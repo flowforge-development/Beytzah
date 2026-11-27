@@ -21,9 +21,9 @@ That puts `~/.local/bin` on your `PATH` (appends to `~/.bashrc` if missing)
 and symlinks each script there, so you can just run:
 
 ```sh
-status.sh ...   # or: status ...
+status pdb:verse_vectors.db proc:build   # status anything
 nosleep start
-addcmd.sh foo.py
+addcmd foo.py
 ```
 
 ## The pieces
