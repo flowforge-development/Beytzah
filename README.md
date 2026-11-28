@@ -1,10 +1,21 @@
 # Beytzah · ביצה
 
+**This is a public repo of software components between friends** — bits we
+actually use ourselves and find genuinely useful. It exists so friends (and
+anyone else who finds a piece useful) can grab it. Not polished product; the
+parts we keep reaching for, kept in public instead of a drawer.
+
 A shared **software LEGO box** — small, general-purpose, single-file components
 that snap into any machine. Each piece is one script, does one job, documents
 itself with `-h`, and composes with every other piece.
 
 The name is Hebrew for *egg* — the box where we keep the good parts.
+
+## Layout
+
+- repo root — the core, shared pieces (the table below)
+- `Ben/` — Ben's personal components
+- `Damian/` — Damian's personal components
 
 ## Installing
 
