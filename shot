@@ -2,35 +2,54 @@
 # shot — screenshots with pixel geometry (spectacle).
 #   shot [out.png]                    full desktop
 #   shot -m [out.png]                 current monitor (origin from pointer)
-#   shot -w [out.png]                 window under cursor (resolved via wm)
-#   shot --interactive [out.png]      interactive region (humans only)
-#   shot --window PATTERN [out.png]   focus + capture exact client pixels
+#   shot -w [out.png]                 window under cursor (resolved via wm under)
+#   shot --window PAT [out.png]       window matched by class/caption
+#   shot --id UUID [out.png]          window by KWin handle (exact)
 #   shot --active [out.png]           active window
 #   shot --crop X,Y,W,H [out.png]     crop from a full capture
-#   flags: --cursor --json
+#   shot --interactive [out.png]      region select (humans only: OFAN_HUMAN=1)
+#   flags: --cursor --json --more
+#   --more  capture anyway when the shot budget is spent
+# --json: one envelope {ok:true,verb:"see",data:{path,width,height,origin,size_mismatch}}
+#         or {ok:false,verb:"see",error,msg,data:{...}}
+# Exit codes: 0 ok · 1 usage · 2 precondition · 3 no match · 5 failed/mismatch
 set -euo pipefail
 
-DIR="$(dirname "$(readlink -f "$0")")"
+DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
 mkdir -p "$STATE_DIR"
 LEDGER="$STATE_DIR/shots.log"
 
-mode=full; out=""; cursor=0; json=0; win=""; crop=""
+usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
+
+fail() { # code error msg
+  if [ "$json" = 1 ]; then
+    jq -cn --arg e "$2" --arg m "$3" '{ok:false,verb:"see",error:$e,msg:$m}'
+  else
+    printf 'shot: %s\n' "$3" >&2
+  fi
+  exit "$1"
+}
+
+mode=full; out=""; cursor=0; json=0; more=0; win=""; winid=""; crop=""; ox=0; oy=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    -f|--full) mode=full; shift ;;
     -m|--monitor) mode=monitor; shift ;;
-    -w) mode=under; shift ;;
+    -w|--under) mode=under; shift ;;
+    --window) mode=window; win="${2:?--window needs a pattern}"; shift 2 ;;
+    --id) mode=id; winid="${2:?--id needs a KWin handle}"; shift 2 ;;
+    --active) mode=active; shift ;;
+    --crop) mode=crop; crop="${2:?--crop needs X,Y,W,H}"; shift 2 ;;
     -r|--interactive)
       [ "${OFAN_HUMAN:-0}" = 1 ] || { echo "shot: interactive region needs a human hand; use --crop X,Y,W,H" >&2; exit 1; }
       mode=interactive; shift ;;
-    --window) mode=window; win="${2:?--window needs a pattern}"; shift 2 ;;
-    --active) mode=active; shift ;;
-    --crop) mode=crop; crop="${2:?--crop needs X,Y,W,H}"; shift 2 ;;
     --cursor) cursor=1; shift ;;
     --json) json=1; shift ;;
-    -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
-    -*) echo "shot: unknown flag $1" >&2; exit 2 ;;
+    --more) more=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "shot: unknown flag $1" >&2; exit 1 ;;
     *) out="$1"; shift ;;
   esac
 done
@@ -38,98 +57,130 @@ done
 out="${out:-/tmp/opencode/shot-$(date +%Y%m%d-%H%M%S).png}"
 mkdir -p "$(dirname "$out")"
 
-geom=""
+# Budget is the stop condition: a capture that cannot be justified is a
+# capture that should have been an answer. Refuse rather than silently spend.
+cap="${OFAN_SHOT_CAP:-30}"
+spent=0
+if [ -f "$LEDGER" ]; then
+  # Budget is per session when we know the session; the ledger itself is
+  # cumulative because friction outlives any one session.
+  if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+    spent=$(grep -cF "	${OPENCODE_SESSION_ID}	" "$LEDGER" 2>/dev/null || true)
+  else
+    spent=$(wc -l < "$LEDGER")
+  fi
+fi
+if [ "$spent" -ge "$cap" ] && [ "$more" != 1 ]; then
+  fail 2 budget "shot budget spent ($spent/$cap); answer with what you have, or pass --more"
+fi
+
+# ---------- resolve target geometry before capturing ----------
+
+gw=""; gh=""; want_client=0
 case "$mode" in
-  window)
-    geom=$("$DIR/wm" geom "$win") || exit 1
-    "$DIR/wm" focus "$win" >/dev/null || exit 1
+  window|active|id|under)
+    want_client=1
+    case "$mode" in
+      window) geom=$("$DIR/wm" geom "$win") || fail 3 no_match "no window matching '$win'" ;;
+      active) geom=$("$DIR/wm" active) || fail 3 no_match "no active window" ;;
+      id)     geom=$("$DIR/wm" geom --id "$winid") || fail 3 no_match "no window with id $winid" ;;
+      under)  geom=$("$DIR/wm" under) || fail 3 no_match "no window under the pointer" ;;
+    esac
+    gw=$(jq -r '.cw // empty' <<< "$geom")
+    gh=$(jq -r '.ch // empty' <<< "$geom")
+    ox=$(jq -r '.cx // empty' <<< "$geom")
+    oy=$(jq -r '.cy // empty' <<< "$geom")
+    [ -n "$gw" ] && [ -n "$gh" ] || fail 3 no_match "window has no client geometry"
+    # focus by handle when we have one, so we cannot capture a sibling window
+    hid=$(jq -r '.id // empty' <<< "$geom")
+    if [ -n "$hid" ]; then
+      "$DIR/wm" focus --id "$hid" >/dev/null || fail 2 precondition "could not focus $hid"
+    else
+      "$DIR/wm" focus "${win:-.}" >/dev/null || fail 2 precondition "could not focus window"
+    fi
     sleep 0.2
     ;;
-  active)
-    geom=$("$DIR/wm" active) || exit 1
-    ;;
-  crop)
-    IFS=, read -r cx cy cw ch <<< "$crop"
-    [ -n "${cw:-}" ] || { echo "shot: --crop needs X,Y,W,H" >&2; exit 2; }
-    tmp="${out%.png}-full.png"
-    src=0
-    timeout "${SHOT_TIMEOUT:-20}" spectacle -b -n -f -o "$tmp" || src=$?
-    [ "$src" = 124 ] && { echo "shot: spectacle timed out" >&2; exit 5; }
-    [ "$src" -ne 0 ] && { echo "shot: spectacle failed (rc=$src)" >&2; exit 5; }
-    magick "$tmp" -crop "${cw}x${ch}+${cx}+${cy}" +repage "$out"
-    rm -f "$tmp"
-    ;;
-  under)
-    # Resolve the window under the pointer ourselves. spectacle -u can fall
-    # back to an interactive region selector, which an agent cannot drag.
-    geom=$("$DIR/wm" under) || exit 3
-    cls=$(jq -r '.cls // ""' <<< "$geom")
-    [ -n "$cls" ] || exit 3
-    "$DIR/wm" focus "$cls" >/dev/null || exit 1
-    sleep 0.2
+  monitor)
+    origin=$(python3 - "$("$DIR/mouse" pos 2>/dev/null || true)" "$DIR/screen" <<'EOF'
+import sys, subprocess
+try:
+    px, py = map(int, sys.argv[1].split())
+except Exception:
+    sys.exit(1)
+out = subprocess.run([sys.argv[2]], capture_output=True, text=True).stdout
+for line in out.splitlines():
+    f = line.split()
+    if len(f) != 4:
+        continue
+    sx, sy = int(f[1]), int(f[2])
+    w, h = map(int, f[3].split("x"))
+    if sx <= px < sx + w and sy <= py < sy + h:
+        print(f"{sx},{sy}")
+        break
+else:
+    sys.exit(1)
+EOF
+) || fail 5 failed "could not resolve the monitor under the pointer"
+    ox=${origin%,*}; oy=${origin#*,}
     ;;
 esac
 
-if [ "$mode" != crop ]; then
+# ---------- capture ----------
+
+run_spectacle() {
+  local rc=0
+  timeout "${SHOT_TIMEOUT:-20}" spectacle "$@" || rc=$?
+  [ "$rc" = 124 ] && fail 5 failed "spectacle timed out; nothing captured"
+  [ "$rc" -ne 0 ] && fail 5 failed "spectacle failed (rc=$rc)"
+  return 0
+}
+
+if [ "$mode" = crop ]; then
+  IFS=, read -r cx cy cw ch <<< "$crop"
+  [ -n "${cw:-}" ] || fail 1 usage "--crop needs X,Y,W,H"
+  tmp="${out%.png}-full.png"
+  run_spectacle -b -n -f -o "$tmp"
+  magick "$tmp" -crop "${cw}x${ch}+${cx}+${cy}" +repage "$out"
+  rm -f "$tmp"
+  ox=$cx; oy=$cy
+else
   args=(-b -n -o "$out")
   [ "$cursor" = 1 ] && args+=(-p)
   case "$mode" in
     full) args+=(-f) ;;
     monitor) args+=(-m) ;;
-    under) args+=(-a -S -e) ;;
+    window|active|id|under) args+=(-a -S -e) ;;
     interactive) args+=(-r) ;;
-    active) args+=(-a -S -e) ;;
-    window) args+=(-a -S -e) ;;
   esac
-  src=0
-  timeout "${SHOT_TIMEOUT:-20}" spectacle "${args[@]}" || src=$?
-  [ "$src" = 124 ] && { echo "shot: spectacle timed out (interactive capture?); nothing captured" >&2; exit 5; }
-  [ "$src" -ne 0 ] && { echo "shot: spectacle failed (rc=$src)" >&2; exit 5; }
+  run_spectacle "${args[@]}"
 fi
 
-[ -s "$out" ] || { echo "shot: no image written" >&2; exit 1; }
+[ -s "$out" ] || fail 5 failed "no image written"
 read -r w h <<< "$(identify -format '%w %h' "$out")"
 
-origin="0,0"
 mismatch=0
-case "$mode" in
-  window|active|under)
-    origin=$(jq -r '"\(.cx),\(.cy)"' <<< "$geom")
-    ew=$(jq -r '.cw' <<< "$geom"); eh=$(jq -r '.ch' <<< "$geom")
-    [ "$w" = "$ew" ] && [ "$h" = "$eh" ] || mismatch=1
-    ;;
-  crop) origin="$cx,$cy" ;;
-  monitor)
-    pos=$("$DIR/mouse" pos 2>/dev/null || true)
-    if [ -n "$pos" ]; then
-      origin=$(python3 - "$pos" <<'EOF'
-import sys
-px, py = map(int, sys.argv[1].split())
-import subprocess
-out = subprocess.run(["screen"], capture_output=True, text=True).stdout
-for line in out.splitlines():
-    name, x, y, wh = line.split()
-    w, h = map(int, wh.split("x"))
-    if x <= px < x + w and y <= py < y + h:
-        print(f"{x},{y}"); break
-else:
-    print("0,0")
-EOF
-)
-    fi
-    ;;
-esac
+if [ "$want_client" = 1 ]; then
+  [ "$w" = "$gw" ] && [ "$h" = "$gh" ] || mismatch=1
+fi
+origin="$ox,$oy"
 
 printf '%s\t%s\t%s\t%sx%s\t%s\t%s\n' \
   "$(date -Is)" "${OPENCODE_SESSION_ID:-}" "$mode" "$w" "$h" "$origin" "$out" >> "$LEDGER"
 
 if [ "$json" = 1 ]; then
-  jq -n --arg path "$out" --arg mode "$mode" \
-        --argjson w "$w" --argjson h "$h" \
-        --arg origin "$origin" --argjson mismatch "$mismatch" \
-        '{path:$path, mode:$mode, width:$w, height:$h, origin:$origin, size_mismatch:$mismatch}'
+  if [ "$mismatch" = 1 ]; then
+    jq -cn --arg p "$out" --argjson w "$w" --argjson h "$h" --arg o "$origin" \
+           --argjson ew "$gw" --argjson eh "$gh" \
+      '{ok:false,verb:"see",error:"mismatch",
+        msg:("capture \($w)x\($h) != window \($ew)x\($eh)"),
+        data:{path:$p,width:$w,height:$h,origin:$o,size_mismatch:1}}'
+    exit 5
+  fi
+  jq -cn --arg p "$out" --argjson w "$w" --argjson h "$h" --arg o "$origin" \
+        --arg mode "$mode" \
+    '{ok:true,verb:"see",data:{path:$p,mode:$mode,width:$w,height:$h,origin:$o,size_mismatch:0}}'
 else
   echo "$out"
-  echo "size: ${w} x ${h}  origin: ${origin}${mismatch:+}"
-  [ "$mismatch" = 1 ] && echo "warning: capture size differs from window geometry" >&2 || true
+  echo "size: ${w} x ${h}  origin: ${origin}"
+  [ "$mismatch" = 1 ] && { echo "shot: capture size ${w}x${h} != window ${gw}x${gh}" >&2; exit 5; } || true
 fi

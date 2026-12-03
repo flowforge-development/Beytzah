@@ -3,6 +3,7 @@
 #   doctor            run all checks, exit 1 if any hard check fails
 #   doctor -q         one line per check
 set -uo pipefail
+[ "${1:-}" = --json ] && shift
 
 DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
 RUNDIR="${XDG_RUNTIME_DIR:-/tmp}/beytzah"

@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # wm — window control via KWin scripting (list, geometry, focus).
 #   wm list [PATTERN]       list windows (class, caption, client rect, frame, minimized, desktops)
+#   wm under                window containing the pointer (topmost), as JSON
+#   --json                  list becomes an array of objects
 #   wm geom PATTERN         first match as JSON: frame + client geometry
+#   wm geom --id UUID       exact window by KWin handle
+#   wm focus --id UUID      focus an exact window, not a class (handles)
 #   wm focus PATTERN        unminimize + activate first match, verify
 set -euo pipefail
 
 STATE="${XDG_RUNTIME_DIR:-/tmp}/beytzah"
 mkdir -p "$STATE"
+
+json=0; argv=()
+for a in "$@"; do case "$a" in --json) json=1 ;; *) argv+=("$a") ;; esac; done
+if [ "${#argv[@]}" -gt 0 ]; then set -- "${argv[@]}"; else set --; fi
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -15,7 +23,8 @@ case "$cmd" in
   *) sed -n '2,6p' "$0"; exit 2 ;;
 esac
 
-pattern="${1:-.}"
+wantid=""
+if [ "${1:-}" = "--id" ]; then wantid="${2:?--id needs a handle}"; pattern=""; else pattern="${1:-.}"; fi
 # escape for a JS string + regex literal
 esc=$(printf '%s' "$pattern" | sed 's/\\/\\\\/g; s/"/\\"/g')
 tok="$$$RANDOM"
@@ -25,32 +34,38 @@ cat > "$script" <<EOF
 const pat = new RegExp("$esc", "i");
 const tok = "$tok";
 const mode = "$cmd";
+const wantId = "$wantid";
+const hid = function (w) { try { return String(w.internalId); } catch (e) { return ""; } };
 let first = null;
-const wins = mode === "active" ? [workspace.activeWindow].filter(function (w) { return !!w; })
+const wins = wantId ? workspace.stackingOrder.filter(function (w) { return hid(w) === wantId; })
+  : mode === "active" ? [workspace.activeWindow].filter(function (w) { return !!w; })
   : mode === "under" ? (function () {
-      const p = workspace.cursorPos, hits = [];
-      for (const w of workspace.windowList()) {
-        const c = w.clientGeometry;
-        if (p.x >= c.x && p.x < c.x + c.width && p.y >= c.y && p.y < c.y + c.height) hits.push(w);
+      // stackingOrder is bottom->top; walk it backwards and stop at the first
+      // window containing the pointer. That is the window a click would hit.
+      const p = workspace.cursorPos, so = workspace.stackingOrder;
+      for (let i = so.length - 1; i >= 0; i--) {
+        const w = so[i], c = w.clientGeometry;
+        if (p.x >= c.x && p.x < c.x + c.width && p.y >= c.y && p.y < c.y + c.height) return [w];
       }
-      return hits.slice(-1);          // topmost window containing the pointer
+      return [];
     })()
-  : workspace.windowList();
+  : workspace.stackingOrder.slice().reverse();   // topmost first
 for (const w of wins) {
   const cls = String(w.resourceClass || "");
   const cap = String(w.caption || "");
-  if (mode !== "active" && mode !== "under" && !pat.test(cls) && !pat.test(cap)) continue;
+  if (!wantId && mode !== "active" && mode !== "under" && !pat.test(cls) && !pat.test(cap)) continue;
   const f = w.frameGeometry, c = w.clientGeometry;
   let desks = "";
   try { desks = w.desktops ? w.desktops.map(function (d) { return d.name; }).join(",") : ""; } catch (e) {}
   console.log("WM_$tok " + JSON.stringify({
-    cls: cls, cap: cap,
+    id: hid(w), cls: cls, cap: cap,
     cx: c.x, cy: c.y, cw: c.width, ch: c.height,
     fx: f.x, fy: f.y, fw: f.width, fh: f.height,
     min: w.minimized ? 1 : 0, desks: desks
   }));
   if (!first) first = w;
 }
+if (wantId && !first) console.log("WM_$tok " + JSON.stringify({ error: "no window with id " + wantId }));
 if (mode === "focus" && first) {
   first.minimized = false;
   workspace.activeWindow = first;
@@ -76,7 +91,11 @@ clean=$(printf '%s\n' "$lines" | sed "s/.*WM_$tok //")
 
 case "$cmd" in
   list)
-    printf '%s\n' "$clean" | jq -r '"\(.cls)\t\(.cap)\t\(.cx),\(.cy) \(.cw)x\(.ch)\tmin=\(.min)\t\(.desks)"'
+    if [ "$json" = 1 ]; then
+      printf '%s\n' "$clean" | jq -s 'map({id,cls,cap,cx,cy,cw,ch,fx,fy,fw,fh,min,desks})'
+    else
+      printf '%s\n' "$clean" | jq -r '"\(.cls)\t\(.cap)\t\(.cx),\(.cy) \(.cw)x\(.ch)\tmin=\(.min)\t\(.desks)"'
+    fi
     ;;
   geom|active|under)
     printf '%s\n' "$clean" | head -1 | jq '.'

@@ -5,10 +5,13 @@
   cdp text [--match S] [--max N]    visible text of the tab
   cdp eval EXPR                     evaluate JS, print JSON
   cdp click CSS [--index N]         click element center via Input domain
+  cdp box CSS [--index N]           element rect in viewport px: x,y top-left, cx,cy center
   cdp fill CSS TEXT                 set input value + fire input/change
   cdp type TEXT                     insert text into focused element
   cdp scroll [CSS] --dy N [--dx N]  scroll page or element
   cdp shot [out.png]                tab screenshot (Page.captureScreenshot)
+  cdp focus                         give the page keyboard focus, report it
+  cdp key CHORD...                  keys through the protocol: ctrl+a, Return, Tab
   cdp nav URL                       navigate the tab
 
 Target: --port P (default: scan 9222,9225,9223,9229) --match S selects tab.
@@ -103,6 +106,51 @@ class WS:
             pass
 
 
+# CDP keyboard: sending keys in-protocol beats OS focus. Chrome's omnibox can
+# hold the focus that the OS window "has", so OS keys silently miss the page.
+KEYS = {}
+for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    KEYS[ch] = (ch, "Key" + ch.upper(), 65 + i)
+for i, ch in enumerate("0123456789"):
+    KEYS[ch] = (ch, "Digit" + ch, 48 + i)
+KEYS.update({
+    "Return": ("Enter", "Enter", 13), "Enter": ("Enter", "Enter", 13),
+    "Tab": ("Tab", "Tab", 9), "Escape": ("Escape", "Escape", 27),
+    "Backspace": ("Backspace", "Backspace", 8), "Delete": ("Delete", "Delete", 46),
+    "space": (" ", "Space", 32), "Home": ("Home", "Home", 36), "End": ("End", "End", 35),
+    "PageUp": ("PageUp", "PageUp", 33), "PageDown": ("PageDown", "PageDown", 34),
+    "ArrowUp": ("ArrowUp", "ArrowUp", 38), "ArrowDown": ("ArrowDown", "ArrowDown", 40),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37), "ArrowRight": ("ArrowRight", "ArrowRight", 39),
+    "Up": ("ArrowUp", "ArrowUp", 38), "Down": ("ArrowDown", "ArrowDown", 40),
+    "Left": ("ArrowLeft", "ArrowLeft", 37), "Right": ("ArrowRight", "ArrowRight", 39),
+})
+MODS = {"alt": 1, "ctrl": 2, "control": 2, "meta": 4, "super": 4, "shift": 8}
+
+
+def send_chord(ws, chord):
+    parts = chord.split("+")
+    mod, key = 0, None
+    for part in parts:
+        low = part.lower()
+        if low in MODS:
+            mod |= MODS[low]
+        else:
+            name = KEYS.get(part)
+            if not name:
+                die(f"unknown key {part!r}", 1)
+            key = name
+    if key is None:
+        die(f"chord {chord!r} has modifiers but no key", 1)
+    k, code, vk = key
+    for typ in ("rawKeyDown", "keyUp"):
+        ws.call("Input.dispatchKeyEvent", {
+            "type": typ, "key": k, "code": code,
+            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk,
+            "modifiers": mod,
+        })
+    return chord
+
+
 def js_str(s):
     return json.dumps(s)
 
@@ -114,8 +162,8 @@ def rect_js(sel, index):
       if (!el) return {{error: "no match for " + {js_str(sel)}}};
       el.scrollIntoView({{block: "center", inline: "center"}});
       const r = el.getBoundingClientRect();
-      return {{x: r.x + r.width / 2, y: r.y + r.height / 2,
-               w: r.width, h: r.height, tag: el.tagName,
+      return {{x: r.x, y: r.y, w: r.width, h: r.height,
+               cx: r.x + r.width / 2, cy: r.y + r.height / 2, tag: el.tagName,
                text: (el.innerText || el.value || "").slice(0, 200)}};
     }})()"""
 
@@ -187,13 +235,24 @@ def main(argv):
             print(json.dumps(val, indent=2) if as_json else (val if isinstance(val, str) else json.dumps(val)))
             return 0
 
+        if cmd == "box":
+            if not rest:
+                die("box needs CSS selector")
+            r = ws.eval(rect_js(rest[0], index))
+            if not r or "error" in r:
+                die((r or {}).get("error", "element not found"), 3)
+            vp = ws.eval("({sx:scrollX, sy:scrollY, vw:innerWidth, vh:innerHeight})")
+            r.update({"viewport": vp})
+            print(json.dumps(r, indent=2) if as_json else f"{round(r['x'])},{round(r['y'])} {round(r['w'])}x{round(r['h'])}")
+            return 0
+
         if cmd == "click":
             if not rest:
                 die("click needs CSS selector")
             r = ws.eval(rect_js(rest[0], index))
             if not r or "error" in r:
                 die((r or {}).get("error", "element not found"), 3)
-            x, y = r["x"], r["y"]
+            x, y = r["cx"], r["cy"]
             for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
                 ws.call("Input.dispatchMouseEvent", {
                     "type": typ, "x": x, "y": y, "button": "left",
@@ -249,6 +308,22 @@ def main(argv):
                 what = "page"
             print(f"scrolled {what} by {dx},{dy}")
             return 0
+
+        if cmd == "key":
+            if not rest:
+                die("key needs at least one chord", 1)
+            for ch in rest:
+                send_chord(ws, ch)
+            print(json.dumps({"chords": rest}) if as_json else " ".join(rest))
+            return 0
+
+        if cmd == "focus":
+            # Tab can walk focus out of the page into browser chrome. Claim it
+            # back explicitly and report whether the OS window really has it.
+            ws.eval("window.focus(); document.body.focus(); 1")
+            v = ws.eval("({focus:document.hasFocus(), el:(document.activeElement.id||document.activeElement.tagName)})")
+            print(json.dumps(v) if as_json else f"focus={v['focus']} el={v['el']}")
+            sys.exit(0 if v.get("focus") else 2)
 
         if cmd == "nav":
             if not rest:

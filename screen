@@ -2,7 +2,15 @@
 # screen — print monitor geometry for coordinate math.
 # Output: <name> <x> <y> <WxH>  (one line per output)
 #   -h  this
+json=0; [ "${1:-}" = --json ] && json=1
 case "${1:-}" in -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;; esac
+if [ "$json" = 1 ]; then
+  kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '
+    /^Output:/ { name=$3 }
+    /Geometry:/ { gsub(/,/, " ", $2); split($2,b," "); split($3,a,"x");
+      printf "{\"name\":\"%s\",\"x\":%s,\"y\":%s,\"w\":%s,\"h\":%s}\n", name,b[1],b[2],a[1],a[2] }' | jq -s .
+  exit 0
+fi
 kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '
   /^Output:/ { name=$3 }
   /Geometry:/ { gsub(/,/, " ", $2); print name, $2, $3 }

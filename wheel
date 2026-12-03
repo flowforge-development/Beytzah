@@ -4,6 +4,7 @@
   wheel N            scroll down N notches (negative scrolls up)
   wheel --h N        scroll right N notches (negative scrolls left)
   wheel --dry        create + destroy the virtual device, send nothing
+  --json             one envelope: {ok:true,verb:"wheel",data:{notches}}
 
 Creates a short-lived REL device per call, emits the wheel event, destroys it.
 Needs write access to /dev/uinput (group input).
@@ -33,8 +34,11 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-    axis, dry = REL_WHEEL, False
+    axis, dry, as_json = REL_WHEEL, False, False
     args = list(argv)
+    if "--json" in args:
+        as_json = True
+        args.remove("--json")
     if "--dry" in args:
         dry = True
         args.remove("--dry")
@@ -67,7 +71,10 @@ def main(argv):
         fcntl.ioctl(fd, UI_DEV_CREATE)
         time.sleep(0.12)
         if not dry and n:
-            os.write(fd, event(EV_REL, axis, n))
+            # evdev REL_WHEEL is positive-up; the agent-facing convention is
+            # positive-down (like PageDown), so negate the vertical axis.
+            v = -n if axis == REL_WHEEL else n
+            os.write(fd, event(EV_REL, axis, v))
             os.write(fd, event(EV_SYN, SYN_REPORT, 0))
             time.sleep(0.05)
     finally:
@@ -77,7 +84,12 @@ def main(argv):
             pass
         os.close(fd)
 
-    if dry:
+    if as_json:
+        import json
+        print(json.dumps({"ok": True, "verb": "wheel",
+                          "data": {"notches": n, "axis": "h" if axis == REL_HWHEEL else "v",
+                                   "dry": dry}}))
+    elif dry:
         print("wheel: device created and destroyed")
     else:
         print(f"wheel: {n} {'horizontal' if axis == REL_HWHEEL else 'vertical'}")

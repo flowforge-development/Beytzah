@@ -4,6 +4,7 @@
 #   selftest --live     move to 3 points (<=2px), restore cursor, capture, hash
 #   selftest --click X Y  additionally click a point you name (changes UI state)
 set -uo pipefail
+[ "${1:-}" = --json ] && shift
 
 DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
 LIVE=0; CLICK=""
@@ -56,13 +57,23 @@ for p in "${pts[@]}"; do
 done
 
 out=$(mktemp --suffix=.png)
-if "$DIR/shot" --active --json "$out" >/tmp/opencode/selftest.json 2>&1; then
+if "$DIR/shot" --active --json --more "$out" >/tmp/opencode/selftest.json 2>&1; then
   h=$(sha256sum "$out" | cut -c1-16)
-  ok "capture $(jq -r '"\(.width)x\(.height) @ \(.origin)"' /tmp/opencode/selftest.json 2>/dev/null) hash=$h"
-  jq -e '.size_mismatch == 0' /tmp/opencode/selftest.json >/dev/null 2>&1 \
-    && ok "geometry consistent" || bad "window size != capture size"
+  w=$(jq -r '.data.width // empty' /tmp/opencode/selftest.json 2>/dev/null)
+  hh=$(jq -r '.data.height // empty' /tmp/opencode/selftest.json 2>/dev/null)
+  o=$(jq -r '.data.origin // empty' /tmp/opencode/selftest.json 2>/dev/null)
+  if [ -n "$w" ] && [ -n "$hh" ]; then
+    ok "capture ${w}x${hh} @ ${o} hash=$h"
+  else
+    bad "capture json missing geometry (envelope changed?)"
+  fi
+  if jq -e '.data.size_mismatch == 0' /tmp/opencode/selftest.json >/dev/null 2>&1; then
+    ok "geometry consistent"
+  else
+    bad "window size != capture size"
+  fi
 else
-  bad "capture failed"
+  bad "capture failed: $(jq -r '.error // "no envelope"' /tmp/opencode/selftest.json 2>/dev/null)"
 fi
 rm -f "$out"
 

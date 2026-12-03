@@ -377,3 +377,132 @@ Status: fixed
 Also caught in passing: `see -w`'s origin printed 0,0 for a window at 0,54 —
 the third instance of one bug (origin hardcoded per-mode instead of derived).
 The geometry branch is now keyed on the same set as the capture branch.
+
+---
+
+## Interaction pass — drag, scroll, keys (live, machine unattended)
+
+All five interaction primitives now exist and are proven against DOM oracles,
+not against screenshots:
+
+- `mouse down|up [btn]` — press/hold and release only (0x40 / 0x80 + button)
+- `mouse drag X1 Y1 X2 Y2` — press, closed-loop move, release; releases even on
+  failure, so a button is never left held
+- `mouse key CHORD...` — OS-level keys: `ctrl+c`, `ctrl+shift+t`, `Return`, `Tab`
+- `ofan dom key CHORD...` — keys through CDP `Input.dispatchKeyEvent`, no OS
+  focus dependence (see F41)
+- `ofan wheel N` — positive scrolls down, matching PageDown
+
+Evidence: drag selected exactly "Drag across this sentence to select it." at
+offsets 0-39; `wheel 5` -> scrollY 600, `wheel -5` -> 0; `ctrl+a` replaced an
+input's value; `ctrl+shift+t` reported ctrl+shift both true; `Tab` moved focus;
+`Return` delivered `Enter`.
+
+### F36 — `windowList()` is creation order, not stacking order
+`wm under` walked `workspace.windowList()` and took the last hit. Konsole was
+above the page but older, so `under` named the page while every click and wheel
+event actually went to the terminal: zero DOM events, `document.hasFocus()`
+false, focus stayed on Konsole.
+Cause: inferring z-order from a list that does not carry it. I tried `[0]` and
+`[-1]` and both were wrong for different reasons, because the list is not a
+stack at all.
+Fix: `workspace.stackingOrder` (bottom -> top, verified: index of activeWindow
+= 15 of 17), walked backwards, first containing hit wins. `wm list` now prints
+top-first, and carries `id` in `--json` (it was being dropped by a fixed-key jq
+map).
+Verified: `under` at a point over both windows reports Konsole; after
+`wm focus --id`, it reports the page and the DOM sees clicks.
+Status: fixed
+
+### F37 — `ydotool stdin` is a keyboard stream, not mouse
+I piped 30 `mousemove` lines into it to batch a human path. It treated them as
+keystrokes and emitted **13,777,125** `Key code: 0 0 0` lines in 10 seconds,
+211 MB in the shell capture, and pressed nothing useful.
+Cause: assuming a stdin interface means the same commands as argv.
+Fix: never use `ydotool stdin`. Per-step forks are the correct design anyway:
+20 forks cost 47 ms total, which is inside the human timing budget, so batching
+bought nothing.
+Status: fixed (hazard documented)
+
+### F38 — `keycode` branches were bare numbers
+Every case arm was `a) 30;;`, which bash executes as the command `30`:
+`29: command not found`, and `key` silently did nothing.
+Cause: copied the shape of a value-returning expression into a shell function,
+where a branch is a command list.
+Fix: every arm is `printf '%s\n' <code> ;;`.
+Status: fixed
+
+### F39 — The envelope passthrough discarded failure
+`ofan` normalizes tools that do not yet speak the envelope, and passed through
+those that do — but with `exit 0`. A budget refusal (`error:"budget"`, tool
+exit 2) returned success to the caller.
+Cause: the passthrough branch checked "is this JSON" and forgot "what did it
+exit".
+Fix: `exit "$rc"` on passthrough. Verified: refusal is rc=2 again.
+Status: fixed
+
+### F40 — Budget counted all time, not this session
+The ledger is cumulative (friction should outlive a session), so a new session
+started already over the cap and every capture was refused on arrival.
+Fix: `spent` is per `OPENCODE_SESSION_ID` when present, total otherwise. `shot`
+enforces it, `ofan state` reports `shots/cap/remaining`, and the reminder
+plugin counts with the identical pattern — one counter, three readers.
+Verified: `OFAN_SHOT_CAP=1` refuses after one capture in a session, `--more`
+overrides, and this session's own count blocked my next capture at 30/30.
+Status: fixed
+
+### F41 — Tab walks focus out of the page, and OS keys then miss it
+After `Tab` from the last focusable element, Chrome moved focus to its own
+chrome; the OS window was still active, `document.hasFocus()` was false, and
+`mouse key Return` / `space` produced nothing. `cdp focus` could not take it
+back (`window.focus()` cannot steal from the omnibox).
+Cause: OS-level keys have no guaranteed target; focus is a separate fact from
+window activation.
+Fix: for anything with a CDP endpoint, send keys **in-protocol** via
+`Input.dispatchKeyEvent` with a key/code/vk table and a modifier bitmask
+(alt 1, ctrl 2, meta 4, shift 8). `ofan dom key` is now the default path for
+web apps; `ofan key` remains for native apps where no protocol exists.
+Verified: `dom key ctrl+a`, `ctrl+shift+t`, `Return`, `Tab` all land with
+correct modifier state.
+Status: fixed
+
+### F42 — Name collisions, twice, in the same function
+`state_data` bound the active window's caption and the shot budget to the same
+jq variable `$cap`, so `caption:$cap` printed the budget and `cap:$cap` printed
+the caption. Earlier, `ofan` keyed its normalizer off `$1`, which is `--port`
+for any real `dom` call.
+Cause: reusing the name of a thing that means two things.
+Fix: `$caption` vs `$cap`; and the normalizer no longer inspects argv at all —
+it asks whether the tool's output already has an `ok` key.
+Status: fixed
+
+### F43 — `box` returned the center but called it `x,y`
+`rect_js` returned `{x: center, y: center, w, h}`, so a click "at box x,y"
+landed 55 px right and 23 px down of the button: the arithmetic was right, the
+shape lied.
+Fix: `{x,y}` is the top-left and `{cx,cy}` is the center; `click` uses cx,cy.
+Status: fixed
+
+### F44 — `shot -m` failed silently after a format change
+`screen` gained a fourth field (`name x y WxH`) and `shot`'s inline python still
+split three, comparing a string to an int and dying; `origin=` was left empty
+without a word. Same class as F29 and F35 — format changed, one consumer not
+updated.
+Fix: parse four fields, coerce ints, pass the screen binary path explicitly, and
+fail 5 with a named error if the monitor cannot be resolved.
+Status: fixed
+
+### F45 — A function returned 1 on success
+`run_spectacle` ended with `[ "$rc" -ne 0 ] && fail ...`; with rc=0 that test is
+false, so the function's exit status was 1 and `set -e` killed `shot` after a
+perfectly good capture. Every screenshot reported failure.
+Fix: explicit `return 0`.
+Status: fixed
+
+### F31 (revisited) — human-mouse layer: recorded, not built
+Damian killed the implementation mid-build: the dependency exists elsewhere and
+it is not MVP. Scrubbed from `mouse` (no `--human`, no path generator). What
+survives is the requirement in the Next list and the math above: minimum-jerk
+path, Fitts's-law duration, log-normal dwell, and the constraint that the
+closed loop still owns the landing.
+Status: open, deliberately unbuilt

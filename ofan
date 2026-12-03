@@ -6,7 +6,11 @@
 #   ofan dom    ...    read and drive a web/Electron app      (cdp)
 #   ofan move X Y      put the pointer at a global point      (mouse)
 #   ofan click [BTN] [at X Y]   click, atomically, if asked   (mouse)
+#   ofan down|up [BTN]         hold or release only            (mouse)
+#   ofan drag X1 Y1 X2 Y2      press, move, release            (mouse)
+#   ofan key    CHORD...       ctrl+c / ctrl+shift+t / Return     (mouse, OS-level)
 #   ofan type   TEXT   keyboard input                         (mouse)
+#   ofan key    CHORD  ctrl+c / ctrl+shift+t / Return / Tab      (mouse)
 #   ofan pos           real cursor position                   (mouse)
 #   ofan wheel  N      scroll notches                         (wheel)
 #   ofan doctor        check every dependency                 (doctor)
@@ -94,23 +98,33 @@ for p in (9222, 9225, 9223, 9229):
 print(" ".join(hits))
 EOF
 )
+  # Same counter shot enforces, same scope: this session, not all time.
   budget=0
-  [ -f "$STATE_DIR/shots.log" ] && budget=$(wc -l < "$STATE_DIR/shots.log")
+  shot_cap="${OFAN_SHOT_CAP:-30}"
+  if [ -f "$STATE_DIR/shots.log" ]; then
+    if [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+      budget=$(grep -cF "	${OPENCODE_SESSION_ID}	" "$STATE_DIR/shots.log" 2>/dev/null || true)
+    else
+      budget=$(wc -l < "$STATE_DIR/shots.log")
+    fi
+  fi
+  remaining=$(( shot_cap - budget ))
 
   jq -cn \
     --arg pos "$pos" --argjson px "${px:-null}" --argjson py "${py:-null}" \
     --arg mon "$mname" --argjson mx "${mx:-null}" --argjson my "${my:-null}" \
     --argjson mw "${mw:-null}" --argjson mh "${mh:-null}" \
-    --arg cls "$acls" --arg cap "$acap" \
+    --arg cls "$acls" --arg caption "$acap" \
     --argjson ax "${ax:-null}" --argjson ay "${ay:-null}" \
     --argjson aw "${aw:-null}" --argjson ah "${ah:-null}" \
     --argjson wins "$wins" --arg eps "$eps" --argjson budget "$budget" \
+    --argjson cap "$shot_cap" --argjson remaining "$remaining" \
     '{pointer:{x:$px,y:$py,known:($px!=null)},
       monitor:{name:$mon,x:$mx,y:$my,w:$mw,h:$mh},
-      window:{cls:$cls,caption:$cap,x:$ax,y:$ay,w:$aw,h:$ah},
+      window:{cls:$cls,caption:$caption,x:$ax,y:$ay,w:$aw,h:$ah},
       windows:$wins,
       endpoints:($eps|split(" ")|map(select(length>0))),
-      shots:$budget}'
+      shots:$budget, cap:$cap, remaining:$remaining}'
 }
 
 if [ "$cmd" = state ]; then
@@ -126,7 +140,7 @@ if [ "$cmd" = state ]; then
         else "\(.window.cls)  \(.window.w)x\(.window.h)+\(.window.x)+\(.window.y)  \(.window.caption)" end),
       "windows   \(.windows)",
       "endpoints " + (if (.endpoints|length) == 0 then "none" else (.endpoints|join(" ")) end),
-      "shots     \(.shots)"' <<< "$d"
+      "shots     \(.shots)/\(.cap) (\(.remaining) left)"' <<< "$d"
   fi
   exit 0
 fi
@@ -137,7 +151,7 @@ case "$cmd" in
   see)      bin=shot ;;
   win)      bin=wm ;;
   dom)      bin=cdp ;;
-  move|click|type|pos) bin=mouse ;;
+  move|click|type|pos|down|up|drag|key) bin=mouse ;;
   wheel)    bin=wheel ;;
   doctor)   bin=doctor ;;
   selftest) bin=selftest ;;
@@ -152,7 +166,7 @@ esac
 
 # Tools that can speak JSON on their own are asked to.
 pre=()
-if [ "$JSON" = 1 ] && [ "$cmd" = see ]; then pre+=(--json); fi
+[ "$JSON" = 1 ] && pre+=(--json)
 
 out=$(mktemp) err=$(mktemp)
 trap 'rm -f "$out" "$err"' EXIT
@@ -164,53 +178,17 @@ else
   "$DIR/$bin" "${pre[@]}" "$@" >"$out" 2>"$err" || rc=$?
 fi
 
-# ---------- normalize: the verb table is the schema ----------
+# ---------- normalize: tools that speak the envelope pass through ----------
 
 data=null
-case "$cmd" in
-  see)
-    data=$(jq -c '.' <"$out" 2>/dev/null) || data=$(jq -Rs '.' <"$out" 2>/dev/null) || data=null ;;
-  win)
-    case "${1:-geom}" in
-      list)
-        data=$(jq -Rs 'split("\n") | map(select(length>0) | split("\t")
-          | {cls:.[0], caption:.[1], rect:.[2], minimized:(.[3]|sub("min=";"")=="1"), desktops:.[4]})' <"$out" 2>/dev/null) || data=null ;;
-      *)
-        data=$(jq -c '.' <"$out" 2>/dev/null) || data=null ;;
-    esac ;;
-  dom)
-    case "${1:-text}" in
-      tabs)
-        data=$(jq -Rs 'split("\n") | map(select(length>0) | split("\t")
-          | {i:(.[0]|tonumber), title:.[1], url:.[2], id:.[3]})' <"$out" 2>/dev/null) || data=null ;;
-      text)
-        data=$(jq -Rs '{text:.}' <"$out" 2>/dev/null) || data=null ;;
-      *)
-        data=$(jq -c '.' <"$out" 2>/dev/null) \
-          || data=$(jq -Rs '.' <"$out" 2>/dev/null) || data=null ;;
-    esac ;;
-  pos)
-    read -r x y <<< "$(cat "$out")" || true
-    data=$(jq -cn --argjson x "${x:-null}" --argjson y "${y:-null}" '{x:$x,y:$y}') ;;
-  move)
-    x=$(jq -r '.x // null' <<< "$(cat "$out")" 2>/dev/null) || x=null
-    if [ -f "$STATE_DIR/cursor" ]; then
-      read -r vx vy <<< "$(cat "$STATE_DIR/cursor")" || true
-      data=$(jq -cn --argjson x "${vx:-null}" --argjson y "${vy:-null}" '{x:$x,y:$y}') || data=null
-    fi ;;
-  click)
-    data=$(jq -cn --arg b "${2:-left}" '{button:$b}') ;;
-  type)
-    data=$(jq -cn --argjson n "$(printf '%s' "$*" | wc -c)" '{chars:$n}') ;;
-  wheel)
-    if [ $# -ge 1 ]; then
-      data=$(jq -cn --argjson n "$1" '{notches:$n}')
-    else
-      # no count = help, not a zero-notch scroll
-      data=null
-    fi ;;
-  doctor|selftest) data=null ;;
-esac
+if [ -s "$out" ]; then
+  if jq -e 'type == "object" and has("ok")' <"$out" >/dev/null 2>&1; then
+    cat "$out"            # the tool already answered in the protocol
+    exit "$rc"            # ...including its exit code: failure must survive
+  fi
+  data=$(jq -c '.' <"$out" 2>/dev/null) \
+    || data=$(jq -Rs '.' <"$out" 2>/dev/null) || data=null
+fi
 
 if [ "$rc" -eq 0 ]; then
   if [ "$JSON" = 1 ]; then

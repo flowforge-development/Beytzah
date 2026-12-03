@@ -2,6 +2,7 @@
 # cursorpos — print the REAL cursor position via KWin scripting.
 # Output: "X Y" (global layout coordinates, same space as screenshots).
 #   -h  this
+json=0; [ "${1:-}" = --json ] && json=1
 case "${1:-}" in -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;; esac
 set -euo pipefail
 

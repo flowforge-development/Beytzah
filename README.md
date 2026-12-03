@@ -63,9 +63,9 @@ origin is a lie waiting to become a misclick.
 |---|---|---|
 | `ofan` | `ofan` | dispatcher: `state` `see` `win` `dom` `move` `click` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
 | `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `-w`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
-| `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `focus` (unminimize + activate) |
-| `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `eval`, `click CSS`, `fill`, `type`, `scroll`, `shot`; refuses to guess between multiple endpoints |
-| `mouse` | `mouse` | closed-loop absolute move from real cursor position; `click left/right/middle`; `type` |
+| `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `under` (topmost window under the pointer), `focus` (unminimize + activate); all take `--id UUID` |
+| `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `box CSS`, `eval`, `click CSS`, `fill`, `key CHORD`, `focus`, `scroll`, `shot`, `nav`; refuses to guess between multiple endpoints |
+| `mouse` | `mouse` | closed-loop absolute move from real cursor position; `click [BTN] [at X Y]`; `down`/`up`; `drag X1 Y1 X2 Y2`; `key CHORD` (OS-level); `type` |
 | `wheel` | `wheel` | scroll notches via a short-lived uinput device (no daemon) |
 | `cursorpos` | `cursorpos` | the real pointer position from KWin, one probe, `X Y` |
 | `screen` | `screen` | monitor geometry for coordinate math |
@@ -75,15 +75,47 @@ origin is a lie waiting to become a misclick.
 Needs KDE Plasma 6 (KWin scripting), `ydotool`, `spectacle`, ImageMagick, `jq`,
 and python3 with `websockets` for `cdp`.
 
+### The protocol
+
+Every tool answers in one envelope, so nothing downstack has to guess a shape:
+
+```
+{"ok":true,"verb":"see","data":{...}}
+{"ok":false,"verb":"see","error":"budget","msg":"..."}
+```
+
+`ofan` adds nothing on success — it forwards `--json` and passes the envelope
+and exit code through unchanged. Exit codes are a taxonomy, not a boolean:
+`0 ok · 1 usage · 2 precondition/contention/budget · 3 no match · 4 denied ·
+5 failed`.
+
+**Budget is the stop condition.** `shot` counts captures per session
+(`OFAN_SHOT_CAP`, default 30) and refuses with `error:"budget"` when spent; the
+reminder injects the same count, and `ofan state` reports
+`shots/cap/remaining`. One counter, three readers. `--more` overrides once.
+
+**Stacking matters.** `wm under` walks `workspace.stackingOrder` backwards
+(topmost first); `windowList()` is creation order and will hand you the wrong
+window. Clicks go to the topmost window under the pointer, which is not
+necessarily the newest.
+
+**Keys: protocol before OS.** `ofan dom key ctrl+a` goes through CDP and cannot
+miss its target. `ofan key` is OS-level and depends on the page holding DOM
+focus — `Tab` can walk focus out into browser chrome, after which OS keys land
+on the chrome, not the page.
+
 ### Next
 
-- **Human-mouse layer** — paths and timing that match a human hand, so automated
-  and manual sessions are indistinguishable. Minimum-jerk path, Fitts's-law
-  duration, log-normal dwell. Humanize the path, never the result: the closed
-  loop still lands within 2 px. Details in `friction.md` F31.
-- **Drag** — `mouse down/up` so press-hold-release exists at all.
-- **Wheel verification** — device works; scroll not yet observed in an app.
-- **OCR / AT-SPI** — text for native apps, where CDP cannot reach.
+- **Effect verification** — `click at` proves the pointer was on target at press
+  time, not that the UI changed. A before/after capture diff would close F02.
+- **OCR / AT-SPI** — text for native apps, where CDP cannot reach. Pixels are
+  still the only read path there.
+- **Human-mouse layer** — recorded, deliberately unbuilt (`friction.md` F31).
+  The dependency exists elsewhere; it is not MVP. When it lands: minimum-jerk
+  path (Flash & Hogan 1985), Fitts's-law duration, log-normal dwell. Humanize
+  the path, never the result — the closed loop still owns the landing.
+- **Drag outside web apps** — `mouse drag` is proven against a text selection;
+  window-title drags and file drops are unproven.
 
 ## House rules
 

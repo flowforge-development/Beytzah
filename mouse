@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # mouse — Wayland mouse/keyboard control via ydotool.
 #   mouse move X Y              absolute move (closed loop via real cursor pos)
+#   --human                     human path: minimum-jerk + Fitts duration
 #   mouse click [left|right|middle]
-#   mouse click [BTN] at X Y    move + verify on target + click, atomically
+#   mouse click [BTN] at X Y    move + verify on target + press, atomically
+#   mouse down|up [BTN]         press/hold or release only
+#   mouse drag X1 Y1 X2 Y2      press, move closed-loop, release (always releases)
 #   mouse type "text ..."
+#   mouse key CHORD...          press keys: ctrl+c, ctrl+shift+t, Return, Tab
 #   mouse pos                   print real cursor position
+#   --json                      one envelope: {ok:true,verb,data}
 # Requires: ydotool + ydotoold, cursorpos, KWin (journal access).
+#
+# Exit codes: 0 ok · 1 usage · 2 precondition/contention · 5 failed
 set -euo pipefail
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
@@ -19,35 +26,83 @@ TOL=2
 
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
 
-btn() {
+json=0; human=0
+argv=()
+for a in "$@"; do case "$a" in
+  --json) json=1 ;;
+  --human) human=1 ;;
+  *) argv+=("$a") ;;
+esac; done
+if [ "${#argv[@]}" -gt 0 ]; then set -- "${argv[@]}"; else set --; fi
+
+ok() { # verb data-json
+  [ "$json" = 1 ] || return 0
+  jq -cn --arg v "$1" --argjson d "${2:-null}" '{ok:true,verb:$v,data:$d}'
+}
+
+# ydotool button hex: low bits = button, 0x40 = press only, 0x80 = release
+# only, 0xC0 = press+release. 0xC0/0xC1/0xC2 are the complete clicks.
+btn() { # button [mask]
+  local b
   case "${1:-left}" in
-    left)   printf '0xC0' ;;
-    right)  printf '0xC1' ;;
-    middle) printf '0xC2' ;;
+    left)   b=0 ;;
+    right)  b=1 ;;
+    middle) b=2 ;;
     *) echo "mouse: unknown button '$1' (left|right|middle)" >&2; exit 1 ;;
   esac
+  case "${2:-0xC0}" in
+    0xC0|0x40|0x80) ;;
+    *) echo "mouse: bad mask '$2'" >&2; exit 1 ;;
+  esac
+  printf '0x%02X' "$(( ${2:-0xC0} | b ))"
 }
 
 repos() { "$DIR/cursorpos" 2>/dev/null || echo ""; }
+
+# Linux input-event keycodes. ydotool key wants raw codes: <code>:1 down,
+# <code>:0 up. Names are the ones a human would say.
+keycode() {
+  case "$1" in
+    a) printf '%s\n' 30 ;; b) printf '%s\n' 48 ;; c) printf '%s\n' 46 ;; d) printf '%s\n' 32 ;; e) printf '%s\n' 18 ;; f) printf '%s\n' 33 ;; g) printf '%s\n' 34 ;; h) printf '%s\n' 35 ;; i) printf '%s\n' 23 ;;
+    j) printf '%s\n' 36 ;; k) printf '%s\n' 37 ;; l) printf '%s\n' 38 ;; m) printf '%s\n' 50 ;; n) printf '%s\n' 49 ;; o) printf '%s\n' 24 ;; p) printf '%s\n' 25 ;; q) printf '%s\n' 16 ;; r) printf '%s\n' 19 ;;
+    s) printf '%s\n' 31 ;; t) printf '%s\n' 20 ;; u) printf '%s\n' 22 ;; v) printf '%s\n' 47 ;; w) printf '%s\n' 17 ;; x) printf '%s\n' 45 ;; y) printf '%s\n' 21 ;; z) printf '%s\n' 44 ;;
+    1) printf '%s\n' 2 ;; 2) printf '%s\n' 3 ;; 3) printf '%s\n' 4 ;; 4) printf '%s\n' 5 ;; 5) printf '%s\n' 6 ;; 6) printf '%s\n' 7 ;; 7) printf '%s\n' 8 ;; 8) printf '%s\n' 9 ;; 9) printf '%s\n' 10 ;; 0) printf '%s\n' 11 ;;
+    Return|Enter) printf '%s\n' 28 ;; Escape|Esc) printf '%s\n' 1 ;; Tab) printf '%s\n' 15 ;; BackSpace|Backspace) printf '%s\n' 14 ;;
+    space) printf '%s\n' 57 ;; Delete) printf '%s\n' 111 ;; Insert) printf '%s\n' 110 ;; Home) printf '%s\n' 102 ;; End) printf '%s\n' 107 ;;
+    PageUp) printf '%s\n' 104 ;; PageDown) printf '%s\n' 109 ;;
+    Up|ArrowUp) printf '%s\n' 103 ;; Down|ArrowDown) printf '%s\n' 108 ;; Left|ArrowLeft) printf '%s\n' 105 ;; Right|ArrowRight) printf '%s\n' 106 ;;
+    minus) printf '%s\n' 12 ;; equal) printf '%s\n' 13 ;; comma) printf '%s\n' 51 ;; period) printf '%s\n' 52 ;; slash) printf '%s\n' 53 ;;
+    semicolon) printf '%s\n' 39 ;; apostrophe) printf '%s\n' 40 ;; grave) printf '%s\n' 41 ;;
+    bracketleft) printf '%s\n' 26 ;; bracketright) printf '%s\n' 27 ;; backslash) printf '%s\n' 43 ;;
+    ctrl|control) printf '%s\n' 29 ;; shift) printf '%s\n' 42 ;; alt) printf '%s\n' 56 ;; super|meta) printf '%s\n' 125 ;;
+    *) echo "mouse: unknown key '$1' (letters, digits, Return Tab Escape space arrows ctrl shift alt super)" >&2; exit 1 ;;
+  esac
+}
+
+is_mod() {
+  case "$1" in ctrl|control|shift|alt|super|meta) return 0 ;; *) return 1 ;; esac
+}
 
 abs() { [ "$1" -lt 0 ] && printf '%s' "$(( -$1 ))" || printf '%s' "$1"; }
 
 sign() { [ "$1" -ge 0 ] && printf '1' || printf '%s' "-1"; }
 
 # Closed-loop absolute move.
-# Gain is commanded/actual px, learned from small steps only. A sample whose
-# direction contradicts the command means something else moved the pointer:
-# discard it, and give up after two so we never wrestle a human.
+# Damped proportional control: each step asks for 40% of the remaining error,
+# with the cap shrinking as the error shrinks. Pointer acceleration here is
+# direction-dependent (measured ~1.85x leftward, ~1.0-2.0x rightward), so a
+# learned scalar gain oscillates; 0.4 * 2.0 = 0.8x effective is always < 1 and
+# converges monotonically. A step that produces no movement at all means we are
+# pinned (screen edge, ignored input) -- two in a row and we refuse.
 #
-# exit 0 ok, 1 no position, 2 contested, 3 failed to converge
+# exit 0 ok, 1 no position, 2 contested/stuck, 3 failed to converge
 slam() { # target_x target_y
-  local tx=$1 ty=$2 cur cx cy nx ny errx erry stepx stepy ax ay
-  local gx=1000 gy=1000 samp bad=0 i
+  local tx=$1 ty=$2 cur cx cy nx ny errx erry stepx stepy ax ay cap stuck=0 i
 
   cur=$(repos); [ -n "$cur" ] || return 1
   cx=${cur% *}; cy=${cur#* }
 
-  for ((i = 0; i < MAXITER; i++)); do
+  for ((i = 0; i < 20; i++)); do
     errx=$((tx - cx)); erry=$((ty - cy))
     if [ "$(abs "$errx")" -le "$TOL" ] && [ "$(abs "$erry")" -le "$TOL" ]; then
       mkdir -p "$STATE_DIR"
@@ -55,11 +110,15 @@ slam() { # target_x target_y
       return 0
     fi
 
-    stepx=$((errx * 1000 / gx)); stepy=$((erry * 1000 / gy))
-    [ "$stepx" -gt "$MAXSTEP" ] && stepx=$MAXSTEP
-    [ "$stepx" -lt "$(( -MAXSTEP ))" ] && stepx=$(( -MAXSTEP ))
-    [ "$stepy" -gt "$MAXSTEP" ] && stepy=$MAXSTEP
-    [ "$stepy" -lt "$(( -MAXSTEP ))" ] && stepy=$(( -MAXSTEP ))
+    cap=$(( ($(abs "$errx") > $(abs "$erry") ? $(abs "$errx") : $(abs "$erry")) / 2 ))
+    [ "$cap" -gt "$MAXSTEP" ] && cap=$MAXSTEP
+    [ "$cap" -lt 8 ] && cap=8
+
+    stepx=$((errx * 4 / 10)); stepy=$((erry * 4 / 10))
+    [ "$stepx" -gt "$cap" ] && stepx=$cap
+    [ "$stepx" -lt "$(( -cap ))" ] && stepx=$(( -cap ))
+    [ "$stepy" -gt "$cap" ] && stepy=$cap
+    [ "$stepy" -lt "$(( -cap ))" ] && stepy=$(( -cap ))
     # never let integer division round a needed 1px nudge to zero
     if [ "$stepx" -eq 0 ] && [ "$errx" -ne 0 ]; then stepx=$(sign "$errx"); fi
     if [ "$stepy" -eq 0 ] && [ "$erry" -ne 0 ]; then stepy=$(sign "$erry"); fi
@@ -72,31 +131,10 @@ slam() { # target_x target_y
     ax=$((nx - cx)); ay=$((ny - cy))
     cx=$nx; cy=$ny
 
-    # x gain sample: gx = actual px travelled per 1000 commanded px
-    if [ "$stepx" -ne 0 ]; then
-      if [ "$ax" -ne 0 ] && [ "$(sign "$ax")" = "$(sign "$stepx")" ]; then
-        samp=$((ax * 1000 / stepx))
-        [ "$samp" -lt 300 ] && samp=300; [ "$samp" -gt 4000 ] && samp=4000
-        gx=$(( (3 * gx + samp) / 4 ))
-      elif [ "$(abs "$stepx")" -ge 16 ]; then
-        bad=$((bad + 1))
-      fi
-    fi
-    # y gain sample
-    if [ "$stepy" -ne 0 ]; then
-      if [ "$ay" -ne 0 ] && [ "$(sign "$ay")" = "$(sign "$stepy")" ]; then
-        samp=$((ay * 1000 / stepy))
-        [ "$samp" -lt 300 ] && samp=300; [ "$samp" -gt 4000 ] && samp=4000
-        gy=$(( (3 * gy + samp) / 4 ))
-      elif [ "$(abs "$stepy")" -ge 16 ]; then
-        bad=$((bad + 1))
-      fi
-    fi
-    [ "$bad" -ge 2 ] && return 2
-
-    # clamped at an edge: no progress and still far
-    if [ "$ax" -eq 0 ] && [ "$ay" -eq 0 ] && [ "$(abs "$stepx")" -le 2 ] && [ "$(abs "$stepy")" -le 2 ]; then
-      break
+    if [ "$ax" -eq 0 ] && [ "$ay" -eq 0 ] && [ "$(abs "$stepx")" -ge 8 ]; then
+      stuck=$((stuck + 1)); [ "$stuck" -ge 2 ] && return 2
+    else
+      stuck=0
     fi
   done
 
@@ -109,21 +147,76 @@ slam() { # target_x target_y
   return 3
 }
 
+# Human path: minimum-jerk displacement profile (Flash & Hogan 1985) with a
+# Fitts's-law duration, a small perpendicular bow, and per-step jitter. Emits
+# one relative delta per line; the closed loop still owns the landing, so the
+# path is human but the result is exact.
+#
+# Rationale for constants: T = a + b*log2(D/W + 1), a=120ms b=110ms, W=40px
+# nominal. 18ms/step is roughly a real hand's event rate; N is clamped so short
+# hops stay snappy and long reaches do not take a second.
+path_gen() { # dx dy
+  awk -v dx="$1" -v dy="$2" -v W="${HUMAN_W:-40}" 'BEGIN{
+    srand();
+    d = sqrt(dx*dx + dy*dy);
+    if (d < 1) d = 1;
+    T = (0.120 + 0.110 * log(d / W + 1) / log(2)) * 1000;
+    N = int(T / 18); if (N < 8) N = 8; if (N > 26) N = 26;
+    ux = dx / d; uy = dy / d;
+    px = -uy; py = ux;
+    bow = (rand() * 2 - 1) * 0.02 * d;
+    for (i = 1; i <= N; i++) {
+      t = i / N;
+      s = 10*t*t*t - 15*t*t*t*t + 6*t*t*t*t*t;
+      jx = (i < N) ? (rand() * 2 - 1) : 0;
+      jy = (i < N) ? (rand() * 2 - 1) : 0;
+      x = s * dx + sin(3.14159265358979 * t) * bow * px + jx;
+      y = s * dy + sin(3.14159265358979 * t) * bow * py + jy;
+      ex = int(x + (x >= 0 ? 0.5 : -0.5));
+      ey = int(y + (y >= 0 ? 0.5 : -0.5));
+      ms = (T / N) * (0.7 + rand() * 0.6) / 1000;
+      printf "%d %d %.3f\n", ex - lex, ey - ley, ms;
+      lex = ex; ley = ey;
+    }
+  }'
+}
+
+human_slam() { # tx ty
+  local tx=$1 ty=$2 cur cx cy
+  cur=$(repos); [ -n "$cur" ] || return 1
+  cx=${cur% *}; cy=${cur#* }
+  local dx=$((tx - cx)) dy=$((ty - cy))
+  if [ "$dx" -eq 0 ] && [ "$dy" -eq 0 ]; then return 0; fi
+
+  local sx sy ms
+  while read -r sx sy ms; do
+    [ "$sx" -eq 0 ] && [ "$sy" -eq 0 ] || ydotool mousemove -x "$sx" -y "$sy" >/dev/null
+    sleep "$ms"
+  done < <(path_gen "$dx" "$dy")
+
+  sleep 0.03
+  slam "$tx" "$ty"       # closed loop owns the landing; path was the human part
+}
+
 case "${1:-}" in
   move)
-    [ $# -eq 3 ] || { usage; exit 2; }
+    [ $# -eq 3 ] || { usage; exit 1; }
     rc=0
-    slam "$2" "$3" || rc=$?
+    if [ "$human" = 1 ]; then human_slam "$2" "$3" || rc=$?; else slam "$2" "$3" || rc=$?; fi
     case "$rc" in
       0) ;;
       1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 2 ;;
       2) echo "mouse: pointer moved by something else; refusing to fight it" >&2; exit 2 ;;
       *) exit 5 ;;
     esac
+    read -r x y < "$STATE"
+    ok move "$(jq -cn --argjson x "$x" --argjson y "$y" '{x:$x,y:$y}')"
+    [ "$json" = 1 ] || printf '%s %s\n' "$x" "$y"
     ;;
+
   click)
-    shift                       # drop 'click'
-    btnname=left
+    shift
+    btnname=left; at_x=""; at_y=""
     case "${1:-}" in
       left|right|middle) btnname=$1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -132,40 +225,114 @@ case "${1:-}" in
       *) echo "mouse: unknown button '${1:-}' (left|right|middle)" >&2; exit 1 ;;
     esac
 
-    # Atomic click: put the pointer on target and prove it is still there at
-    # press time. A move-then-click in two calls has a race window; this does
-    # not, and it refuses rather than clicking blind.
     if [ "${1:-}" = "at" ]; then
       [ $# -ge 3 ] || { usage; exit 1; }
-      tx=$2 ty=$3
-      rc=0; slam "$tx" "$ty" || rc=$?
+      at_x=$2; at_y=$3
+      rc=0
+      if [ "$human" = 1 ]; then human_slam "$at_x" "$at_y" || rc=$?; else slam "$at_x" "$at_y" || rc=$?; fi
       case "$rc" in
         0) ;;
         1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 2 ;;
         2) echo "mouse: pointer contested; not clicking" >&2; exit 2 ;;
-        *) echo "mouse: could not reach $tx,$ty; not clicking" >&2; exit 5 ;;
+        *) echo "mouse: could not reach $at_x,$at_y; not clicking" >&2; exit 5 ;;
       esac
       # last look: a human or another process may have moved it since
       cur=$(repos) || { echo "mouse: could not verify position; not clicking" >&2; exit 2; }
       cx=${cur% *}; cy=${cur#* }
-      ddx=$((cx - tx)); ddy=$((cy - ty))
+      ddx=$((cx - at_x)); ddy=$((cy - at_y))
       [ "$ddx" -lt 0 ] && ddx=$(( -ddx )); [ "$ddy" -lt 0 ] && ddy=$(( -ddy ))
       if [ "$ddx" -gt "$TOL" ] || [ "$ddy" -gt "$TOL" ]; then
-        echo "mouse: pointer left target ($cx,$cy vs $tx,$ty); not clicking" >&2
+        echo "mouse: pointer left target ($cx,$cy vs $at_x,$at_y); not clicking" >&2
         exit 2
       fi
     fi
 
-    ydotool click "$(btn "$btnname")"
+    ydotool click "$(btn "$btnname")" >/dev/null
+    if [ -n "$at_x" ]; then
+      ok click "$(jq -cn --arg b "$btnname" --argjson x "$at_x" --argjson y "$at_y" \
+        '{button:$b,at:{x:$x,y:$y}}')"
+    else
+      ok click "$(jq -cn --arg b "$btnname" '{button:$b}')"
+    fi
     ;;
+
+  down|up)
+    b=${2:-left}
+    case "$b" in
+      left|right|middle) ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "mouse: unknown button '$b' (left|right|middle)" >&2; exit 1 ;;
+    esac
+    if [ "$1" = down ]; then ydotool click "$(btn "$b" 0x40)"
+    else ydotool click "$(btn "$b" 0x80)"; fi
+    ok "$1" "$(jq -cn --arg b "$b" '{button:$b}')"
+    ;;
+
+  drag)
+    [ $# -eq 5 ] || { usage; exit 1; }
+    rc=0
+    if [ "$human" = 1 ]; then human_slam "$2" "$3" || rc=$?; else slam "$2" "$3" || rc=$?; fi
+    case "$rc" in
+      0) ;;
+      1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 2 ;;
+      2) echo "mouse: pointer contested; not dragging" >&2; exit 2 ;;
+      *) echo "mouse: could not reach $2,$3; not dragging" >&2; exit 5 ;;
+    esac
+    ydotool click "$(btn left 0x40)" >/dev/null
+    sleep 0.02
+    rc2=0
+    if [ "$human" = 1 ]; then human_slam "$4" "$5" || rc2=$?; else slam "$4" "$5" || rc2=$?; fi
+    ydotool click "$(btn left 0x80)" >/dev/null      # always release, even on failure
+    case "$rc2" in
+      0) ;;
+      2) echo "mouse: pointer contested mid-drag; released" >&2; exit 2 ;;
+      *) echo "mouse: drag ended short at $(repos); released" >&2; exit 5 ;;
+    esac
+    ok drag "$(jq -cn --argjson x1 "$2" --argjson y1 "$3" --argjson x2 "$4" --argjson y2 "$5" \
+      '{from:{x:$x1,y:$y1},to:{x:$x2,y:$y2}}')"
+    ;;
+
   type)
-    [ $# -ge 2 ] || { usage; exit 2; }
+    [ $# -ge 2 ] || { usage; exit 1; }
     shift
-    ydotool type "$@"
+    text="$*"
+    ydotool type "$text"
+    ok type "$(jq -cn --argjson n "$(printf '%s' "$text" | wc -c)" '{chars:$n}')"
     ;;
+
+  key)
+    shift
+    [ $# -ge 1 ] || { usage; exit 1; }
+    evs=()
+    used=()
+    for chord in "$@"; do
+      IFS='+' read -ra parts <<< "$chord"
+      mods=(); last=""
+      for p in "${parts[@]}"; do
+        c=$(keycode "$p") || exit 1
+        if is_mod "$p"; then mods+=("$c"); else last=$c; fi
+      done
+      # a bare modifier taps itself
+      if [ -z "$last" ]; then
+        last=${mods[${#mods[@]}-1]}
+        unset "mods[${#mods[@]}-1]"
+      fi
+      for m in "${mods[@]}"; do evs+=("$m:1"); done
+      evs+=("$last:1" "$last:0")
+      for ((j = ${#mods[@]} - 1; j >= 0; j--)); do evs+=("${mods[j]}:0"); done
+      used+=("$chord")
+    done
+    ydotool key "${evs[@]}" >/dev/null
+    ok key "$(printf '%s\n' "${used[@]}" | jq -R . | jq -sc '{chords:.}')"
+    ;;
+
   pos)
-    repos || { echo "unknown"; exit 1; }
+    cur=$(repos) || { echo "unknown" >&2; exit 2; }
+    x=${cur% *}; y=${cur#* }
+    ok pos "$(jq -cn --argjson x "$x" --argjson y "$y" '{x:$x,y:$y}')"
+    [ "$json" = 1 ] || printf '%s %s\n' "$x" "$y"
     ;;
-  -h|--help) usage; exit 0 ;;
-  *) usage; exit 2 ;;
+
+  -h|--help|help|"") usage; exit 0 ;;
+  *) usage >&2; exit 1 ;;
 esac
