@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# selftest — prove the body works: pointer accuracy, capture truth, window control.
+#   selftest            dry: checks + planned moves, touches nothing
+#   selftest --live     move to 3 points (<=2px), restore cursor, capture, hash
+#   selftest --click X Y  additionally click a point you name (changes UI state)
+set -uo pipefail
+
+DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+LIVE=0; CLICK=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --live) LIVE=1; shift ;;
+    --click) CLICK="${2:?--click needs X Y}"; shift 2 ;;
+    -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
+    *) echo "selftest: unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+
+fails=0
+ok()  { printf '  ok    %s\n' "$1"; }
+bad() { fails=1; printf '  FAIL  %s\n' "$1"; }
+
+read -r MON MX MY SW SH <<< "$("$DIR/screen" | head -1 | awk '{print $1, $2, $3, $4}' | tr 'x' ' ')"
+
+start=$("$DIR/mouse" pos 2>/dev/null || true)
+[[ "$start" =~ ^-?[0-9]+[[:space:]]+-?[0-9]+$ ]] || { echo "selftest: cannot read cursor position"; exit 1; }
+sx=${start% *}; sy=${start#* }
+
+# Three points inside the primary monitor, away from edges, in global space.
+pts=()
+for frac in 25 50 75; do
+  pts+=("$(( MX + SW * frac / 100 )),$(( MY + SH * frac / 100 ))")
+done
+
+echo "selftest  cursor=$start  monitor=$MON ${SW}x${SH}+${MX}+${MY}  mode=$([ $LIVE = 1 ] && echo live || echo dry)"
+echo "  plan: ${pts[*]}"
+[ -n "$CLICK" ] && echo "  click: $CLICK (opt-in)"
+
+if [ "$LIVE" = 0 ]; then
+  echo "  dry run — nothing moved. Use --live."
+  exit 0
+fi
+
+restore() { "$DIR/mouse" move "$sx" "$sy" >/dev/null 2>&1 || true; }
+trap restore EXIT
+
+for p in "${pts[@]}"; do
+  x=${p%,*}; y=${p#*,}
+  if ! "$DIR/mouse" move "$x" "$y" >/dev/null 2>&1; then bad "move $x,$y (command failed)"; continue; fi
+  got=$("$DIR/mouse" pos 2>/dev/null || true)
+  gx=${got% *}; gy=${got#* }
+  dx=$(( gx - x )); dy=$(( gy - y ))
+  [ "$dx" -lt 0 ] && dx=$(( -dx )); [ "$dy" -lt 0 ] && dy=$(( -dy ))
+  if [ "$dx" -le 2 ] && [ "$dy" -le 2 ]; then ok "move $x,$y -> $gx,$gy (err $dx,$dy)"
+  else bad "move $x,$y -> $gx,$gy (err $dx,$dy > 2)"; fi
+done
+
+out=$(mktemp --suffix=.png)
+if "$DIR/shot" --active --json "$out" >/tmp/opencode/selftest.json 2>&1; then
+  h=$(sha256sum "$out" | cut -c1-16)
+  ok "capture $(jq -r '"\(.width)x\(.height) @ \(.origin)"' /tmp/opencode/selftest.json 2>/dev/null) hash=$h"
+  jq -e '.size_mismatch == 0' /tmp/opencode/selftest.json >/dev/null 2>&1 \
+    && ok "geometry consistent" || bad "window size != capture size"
+else
+  bad "capture failed"
+fi
+rm -f "$out"
+
+wcount=$("$DIR/wm" list 2>/dev/null | wc -l)
+wact=$("$DIR/wm" active 2>/dev/null | jq -r '.cls // "?"')
+if [ "$wcount" -gt 0 ]; then ok "window control ($wcount windows, active: $wact)"
+else bad "window list empty"; fi
+
+if [ -n "$CLICK" ]; then
+  "$DIR/mouse" move "$CLICK" >/dev/null 2>&1 && "$DIR/mouse" click left >/dev/null 2>&1 \
+    && ok "click $CLICK" || bad "click $CLICK"
+fi
+
+echo
+[ "$fails" = 0 ] && echo "body: sound" || echo "body: broken"
+exit "$fails"

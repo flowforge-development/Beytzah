@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# cursorpos — print the REAL cursor position via KWin scripting.
+# Output: "X Y" (global layout coordinates, same space as screenshots).
+#   -h  this
+case "${1:-}" in -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;; esac
+set -euo pipefail
+
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}/beytzah"
+mkdir -p "$RUNDIR"
+PROBE="$RUNDIR/cursor_probe.js"
+TOKEN="$$$RANDOM"
+printf '%s\n' "console.log(\"CURSOR_$TOKEN \" + workspace.cursorPos.x + \",\" + workspace.cursorPos.y);" > "$PROBE"
+
+name="cursorprobe_$TOKEN"
+since=$(date +%s)
+qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$PROBE" "$name" >/dev/null
+qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null
+
+line=""
+for _ in $(seq 1 30); do
+  line=$(journalctl --user -b --since "@$((since-1))" -o cat 2>/dev/null | grep "CURSOR_$TOKEN " | tail -1 || true)
+  [ -n "$line" ] && break
+  sleep 0.03
+done
+
+qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1 || true
+
+[ -n "$line" ] || { echo "cursorpos: no response from KWin" >&2; exit 1; }
+echo "$line" | sed 's/.*CURSOR_[0-9]* //' | tr ',' ' '

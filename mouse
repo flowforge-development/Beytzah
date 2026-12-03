@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# mouse — Wayland mouse/keyboard control via ydotool.
+#   mouse move X Y              absolute move (closed loop via real cursor pos)
+#   mouse click [left|right|middle]
+#   mouse type "text ..."
+#   mouse pos                   print real cursor position
+# Requires: ydotool + ydotoold, cursorpos, KWin (journal access).
+set -euo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
+STATE="$STATE_DIR/cursor"
+SELF="$(readlink -f "$0")"
+DIR="$(dirname "$SELF")"
+
+MAXSTEP=600   # px per iteration: keeps pointer acceleration near-linear
+MAXITER=14
+TOL=2
+
+usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
+
+btn() {
+  case "${1:-left}" in
+    left)   printf '0xC0' ;;
+    right)  printf '0xC1' ;;
+    middle) printf '0xC2' ;;
+    *) echo "mouse: unknown button '$1' (left|right|middle)" >&2; exit 2 ;;
+  esac
+}
+
+repos() { "$DIR/cursorpos" 2>/dev/null || echo ""; }
+
+abs() { [ "$1" -lt 0 ] && printf '%s' "$(( -$1 ))" || printf '%s' "$1"; }
+
+sign() { [ "$1" -ge 0 ] && printf '1' || printf '%s' "-1"; }
+
+# Closed-loop absolute move.
+# Gain is commanded/actual px, learned from small steps only. A sample whose
+# direction contradicts the command means something else moved the pointer:
+# discard it, and give up after two so we never wrestle a human.
+#
+# exit 0 ok, 1 no position, 2 contested, 3 failed to converge
+slam() { # target_x target_y
+  local tx=$1 ty=$2 cur cx cy nx ny errx erry stepx stepy ax ay
+  local gx=1000 gy=1000 samp bad=0 i
+
+  cur=$(repos); [ -n "$cur" ] || return 1
+  cx=${cur% *}; cy=${cur#* }
+
+  for ((i = 0; i < MAXITER; i++)); do
+    errx=$((tx - cx)); erry=$((ty - cy))
+    if [ "$(abs "$errx")" -le "$TOL" ] && [ "$(abs "$erry")" -le "$TOL" ]; then
+      mkdir -p "$STATE_DIR"
+      printf '%s %s\n' "$cx" "$cy" > "$STATE"
+      return 0
+    fi
+
+    stepx=$((errx * 1000 / gx)); stepy=$((erry * 1000 / gy))
+    [ "$stepx" -gt "$MAXSTEP" ] && stepx=$MAXSTEP
+    [ "$stepx" -lt "$(( -MAXSTEP ))" ] && stepx=$(( -MAXSTEP ))
+    [ "$stepy" -gt "$MAXSTEP" ] && stepy=$MAXSTEP
+    [ "$stepy" -lt "$(( -MAXSTEP ))" ] && stepy=$(( -MAXSTEP ))
+    # never let integer division round a needed 1px nudge to zero
+    if [ "$stepx" -eq 0 ] && [ "$errx" -ne 0 ]; then stepx=$(sign "$errx"); fi
+    if [ "$stepy" -eq 0 ] && [ "$erry" -ne 0 ]; then stepy=$(sign "$erry"); fi
+
+    ydotool mousemove -x "$stepx" -y "$stepy"
+    sleep 0.04
+
+    cur=$(repos); [ -n "$cur" ] || return 1
+    nx=${cur% *}; ny=${cur#* }
+    ax=$((nx - cx)); ay=$((ny - cy))
+    cx=$nx; cy=$ny
+
+    # x gain sample: gx = actual px travelled per 1000 commanded px
+    if [ "$stepx" -ne 0 ]; then
+      if [ "$ax" -ne 0 ] && [ "$(sign "$ax")" = "$(sign "$stepx")" ]; then
+        samp=$((ax * 1000 / stepx))
+        [ "$samp" -lt 300 ] && samp=300; [ "$samp" -gt 4000 ] && samp=4000
+        gx=$(( (3 * gx + samp) / 4 ))
+      elif [ "$(abs "$stepx")" -ge 16 ]; then
+        bad=$((bad + 1))
+      fi
+    fi
+    # y gain sample
+    if [ "$stepy" -ne 0 ]; then
+      if [ "$ay" -ne 0 ] && [ "$(sign "$ay")" = "$(sign "$stepy")" ]; then
+        samp=$((ay * 1000 / stepy))
+        [ "$samp" -lt 300 ] && samp=300; [ "$samp" -gt 4000 ] && samp=4000
+        gy=$(( (3 * gy + samp) / 4 ))
+      elif [ "$(abs "$stepy")" -ge 16 ]; then
+        bad=$((bad + 1))
+      fi
+    fi
+    [ "$bad" -ge 2 ] && return 2
+
+    # clamped at an edge: no progress and still far
+    if [ "$ax" -eq 0 ] && [ "$ay" -eq 0 ] && [ "$(abs "$stepx")" -le 2 ] && [ "$(abs "$stepy")" -le 2 ]; then
+      break
+    fi
+  done
+
+  mkdir -p "$STATE_DIR"
+  printf '%s %s\n' "$cx" "$cy" > "$STATE"
+  errx=$((tx - cx)); erry=$((ty - cy))
+  [ "$(abs "$errx")" -le "$TOL" ] && [ "$(abs "$erry")" -le "$TOL" ] && return 0
+  printf 'mouse: stopped at %s,%s (target %s,%s, err %s,%s)\n' \
+    "$cx" "$cy" "$tx" "$ty" "$errx" "$erry" >&2
+  return 3
+}
+
+case "${1:-}" in
+  move)
+    [ $# -eq 3 ] || { usage; exit 2; }
+    rc=0
+    slam "$2" "$3" || rc=$?
+    case "$rc" in
+      0) ;;
+      1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 1 ;;
+      2) echo "mouse: pointer moved by something else; refusing to fight it" >&2; exit 2 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  click)
+    # Validate before acting: an argument like -h must never reach ydotool.
+    case "${2:-left}" in
+      left|right|middle) ;;
+      *) echo "mouse: unknown button '${2:-}' (left|right|middle)" >&2; exit 2 ;;
+    esac
+    ydotool click "$(btn "${2:-left}")"
+    ;;
+  type)
+    [ $# -ge 2 ] || { usage; exit 2; }
+    shift
+    ydotool type "$@"
+    ;;
+  pos)
+    repos || { echo "unknown"; exit 1; }
+    ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage; exit 2 ;;
+esac

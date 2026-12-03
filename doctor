@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# doctor — prove each dependency of the body is live. Read-only, never moves the pointer.
+#   doctor            run all checks, exit 1 if any hard check fails
+#   doctor -q         one line per check
+set -uo pipefail
+
+DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}/beytzah"
+QUIET=0
+[ "${1:-}" = "-q" ] && QUIET=1
+
+fails=0
+ok()   { [ "$QUIET" = 1 ] && printf 'PASS  %s\n' "$1" || printf '\033[32mPASS\033[0m  %-22s %s\n' "$1" "$2"; }
+bad()  { fails=1; [ "$QUIET" = 1 ] && printf 'FAIL  %s\n' "$1" || printf '\033[31mFAIL\033[0m  %-22s %s\n' "$1" "$2"; }
+skip() { [ "$QUIET" = 1 ] && printf 'SKIP  %s\n' "$1" || printf '\033[33mSKIP\033[0m  %-22s %s\n' "$1" "$2"; }
+warn() { [ "$QUIET" = 1 ] && printf 'WARN  %s\n' "$1" || printf '\033[33mWARN\033[0m  %-22s %s\n' "$1" "$2"; }
+
+note() { [ "$QUIET" = 1 ] || printf '      %-22s %s\n' "" "$1"; }
+
+check_uinput() {
+  if [ -w /dev/uinput ]; then ok uinput "wheel + future drag/press"; else bad uinput "/dev/uinput not writable (group input)"; fi
+}
+
+check_ydotool() {
+  local sock="${YDOTOOL_SOCKET:-/run/user/$(id -u)/.ydotool_socket}"
+  if [ ! -S "$sock" ]; then bad ydotool "no socket at $sock (ydotoold not running)"; return; fi
+  if command -v ydotool >/dev/null; then ok ydotool "socket $sock"; else bad ydotool "ydotool binary missing"; fi
+}
+
+check_kwin() {
+  local tok="doc$$$RANDOM" out=""
+  local f="$RUNDIR/doctor_$tok.js"
+  mkdir -p "$RUNDIR"
+  printf 'console.log("DOC_%s " + workspace.windowList().length);\n' "$tok" > "$f"
+  local since; since=$(date +%s)
+  qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$f" "doc_$tok" >/dev/null 2>&1 || {
+    bad kwin "cannot load script (D-Bus)"; rm -f "$f"; return; }
+  qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null 2>&1
+  for _ in $(seq 1 20); do
+    out=$(journalctl --user -b --since "@$((since - 1))" -o cat 2>/dev/null | grep "DOC_$tok " | tail -1 || true)
+    [ -n "$out" ] && break
+    sleep 0.03
+  done
+  qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "doc_$tok" >/dev/null 2>&1 || true
+  rm -f "$f"
+  if [ -n "$out" ]; then ok kwin "scripting + journal (${out##* })"
+  else bad kwin "script ran but nothing in journal"; fi
+}
+
+check_screen() {
+  local n
+  n=$("$DIR/screen" 2>/dev/null | wc -l)
+  if [ "$n" -gt 0 ]; then ok screen "$n outputs"; else bad screen "kscreen-doctor returned no geometry"; fi
+}
+
+check_cdp() {
+  local found
+  found=$(python3 - <<'EOF'
+import json, urllib.request
+hits = []
+for p in (9222, 9225, 9223, 9229):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{p}/json/version", timeout=0.25) as r:
+            v = json.loads(r.read())
+            hits.append(f"{p}:{v.get('Browser', '?').split('/')[0]}")
+    except Exception:
+        continue
+print(" ".join(hits))
+EOF
+)
+  local n
+  n=$(printf '%s' "$found" | wc -w)
+  if [ "$n" = 1 ]; then ok cdp "endpoint $found"
+  elif [ "$n" -gt 1 ]; then warn cdp "ambiguous: $found (pass --port)"; else skip cdp "no --remote-debugging-port app running"; fi
+}
+
+check_tools() {
+  local missing=""
+  for c in jq magick identify kscreen-doctor journalctl qdbus6 spectacle; do
+    command -v "$c" >/dev/null || missing="$missing $c"
+  done
+  if [ -z "$missing" ]; then ok tools "jq magick identify kscreen-doctor qdbus6 spectacle"
+  else bad tools "missing:$missing"; fi
+  if python3 -c 'import websockets' 2>/dev/null; then ok python "websockets (cdp)"; else bad python "websockets missing (cdp)"; fi
+}
+
+check_cursor() {
+  local p
+  p=$(timeout 3 "$DIR/cursorpos" 2>/dev/null || true)
+  if [[ "$p" =~ ^-?[0-9]+[[:space:]]+-?[0-9]+$ ]]; then ok cursorpos "real position $p"
+  else bad cursorpos "no position (0.5s probe failed)"; fi
+}
+
+echo "ofan doctor — $(date '+%F %T')"
+check_tools
+check_screen
+check_kwin
+check_cursor
+check_uinput
+check_ydotool
+check_cdp
+echo
+if [ "$fails" = 0 ]; then echo "body: ready"; else echo "body: degraded (see FAIL)"; fi
+exit "$fails"

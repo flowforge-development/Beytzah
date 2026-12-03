@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+r"""
+slurp — the "get files" tool. Pull files off a device or an internet endpoint,
+filter by pattern, tag/rename them, save to a target dir or tarball.
+
+FORMULA
+    Get X off of Y, flag all instances of B as N, save as Z.
+
+    X = what to get        (-t/--type, -g/--glob, -r/--regex)
+    Y = source             (-d/--device: adb | local | mtp | ssh | http | github)
+    B = instances to flag  (positional patterns / -m/--match)
+    N = rename/tag         (--as, --tag, --prefix, --suffix)
+    Z = where to save      (-o/--to, --tar, --tar-only)
+
+COMPONENTS (each swappable)
+    source    — adb / local / mtp / ssh / http / github
+    scan      — walk roots, stat files (size + mtime)
+    filter    — type / glob / regex / match / exclude / date / size
+    sort      — order the selection (--sort, --reverse)
+    transform — rename/tag via template
+    sink      — parallel pull to dir and/or tarball
+
+EXAMPLES
+    # every image/video after 2025 off the phone, mirrored
+    slurp -d adb -t image,video --after 2025-12-31 -o ~/Downloads/PhoneBak
+
+    # flag all "vacation" shots, rename with date, tarball only
+    slurp -d adb:57090DLCR003JU -t jpg vacation --as "{date}_{name}{ext}" --tar-only --tar vac.tar
+
+    # tag every PXL video with "phone", flatten, 8 threads
+    slurp -d adb -t mp4 -m "PXL" --tag phone --flatten -j 8
+
+    # download a whole github repo (or a filtered subset)
+    slurp -d github:torvalds/linux -t c --match "kernel/sched" -o linux-sched
+
+    # grab a single file from a URL
+    slurp -d https://example.com/releases/tool.tar.gz -o downloads
+
+    # pull files from an http directory index, recursing into subdirs
+    slurp -d https://example.com/files/ -t pdf --recursive --depth 3 -o pdfs
+
+    # local dir, regex match, inject matched group into the name
+    slurp -d local:/mnt/sdcard -m "IMG_(\d+)" --as "{match}{ext}" -o out
+
+    # sort newest-first so {n} numbers newest-first
+    slurp -d adb -t jpg --sort mtime --reverse --as "{n:03d}_{name}{ext}"
+
+    # list what's available
+    slurp --list-devices
+
+NOTES
+    * one source per run; compose multiple devices with multiple slurp calls.
+    * date filters (--after/--before) are approximate for github (repo push
+      time) and unavailable for http directory indexes.
+    * http directory indexes are single-level by default; use --recursive
+      (with --depth) to crawl subdirectories. github sources always list
+      the whole tree.
+"""
+
+import argparse
+import fnmatch
+import glob
+import itertools
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+
+VERSION = "1.1.0"
+UA = f"slurp/{VERSION}"
+
+TYPE_PRESETS = {
+    "image": {"jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp",
+              "dng", "raw", "cr2", "nef", "arw", "tif", "tiff"},
+    "video": {"mp4", "mov", "m4v", "3gp", "3gpp", "webm", "mkv", "avi",
+              "mpeg", "mpg", "ts", "mts"},
+    "audio": {"mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "wma"},
+}
+
+ADB_DEFAULT_ROOTS = [
+    "/sdcard/DCIM", "/sdcard/Pictures", "/sdcard/Movies", "/sdcard/Download",
+    "/sdcard/Documents", "/sdcard/Music", "/sdcard/Recordings",
+]
+
+
+# --------------------------------------------------------------------------- #
+# sources
+# --------------------------------------------------------------------------- #
+
+class Source:
+    def __init__(self, name):
+        self.name = name
+
+    def list(self, roots, args=None):
+        """Yield (remote, rel, size, mtime) tuples."""
+        raise NotImplementedError
+
+    def pull(self, remote, local):
+        """Copy one file from remote to local (host path)."""
+        raise NotImplementedError
+
+
+def relpath_for(path, roots):
+    for r in roots:
+        r = r.rstrip("/")
+        if path == r:
+            return os.path.basename(path)
+        if path.startswith(r + "/"):
+            return path[len(r) + 1:]
+    return os.path.basename(path)
+
+
+class AdbSource(Source):
+    def __init__(self, serial=None):
+        super().__init__(f"adb:{serial}" if serial else "adb")
+        self.serial = serial
+
+    def _adb(self, *a):
+        cmd = ["adb"]
+        if self.serial:
+            cmd += ["-s", self.serial]
+        return cmd + list(a)
+
+    def list(self, roots, args=None):
+        find_part = " ".join(shlex.quote(r) for r in roots)
+        shell = (f"find {find_part} -type f 2>/dev/null | "
+                 f"while IFS= read -r f; do stat -c '%s %Y %n' \"$f\" 2>/dev/null; done")
+        out = subprocess.run(self._adb("shell", shell),
+                             capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) != 3:
+                continue
+            try:
+                size, mtime = int(parts[0]), float(parts[1])
+            except ValueError:
+                continue
+            yield parts[2], relpath_for(parts[2], roots), size, mtime
+
+    def pull(self, remote, local):
+        os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
+        subprocess.run(self._adb("pull", "-a", remote, local),
+                       check=True, capture_output=True)
+
+
+class LocalSource(Source):
+    def __init__(self, path, name=None):
+        super().__init__(name or f"local:{path}")
+        self.path = os.path.abspath(path)
+
+    def list(self, roots, args=None):
+        for root in roots:
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fn in filenames:
+                    p = os.path.join(dirpath, fn)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    yield p, relpath_for(p, [root]), st.st_size, st.st_mtime
+
+    def pull(self, remote, local):
+        os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
+        shutil.copy2(remote, local)
+
+
+class SshSource(Source):
+    def __init__(self, host):
+        super().__init__(f"ssh:{host}")
+        self.host = host
+
+    def list(self, roots, args=None):
+        find_part = " ".join(shlex.quote(r) for r in roots)
+        shell = (f"find {find_part} -type f 2>/dev/null | "
+                 f"while IFS= read -r f; do stat -c '%s %Y %n' \"$f\" 2>/dev/null; done")
+        out = subprocess.run(["ssh", self.host, shell],
+                             capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) != 3:
+                continue
+            try:
+                size, mtime = int(parts[0]), float(parts[1])
+            except ValueError:
+                continue
+            yield parts[2], relpath_for(parts[2], roots), size, mtime
+
+    def pull(self, remote, local):
+        os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
+        subprocess.run(["scp", "-p", f"{self.host}:{remote}", local],
+                       check=True, capture_output=True)
+
+
+class HttpSource(Source):
+    """github:OWNER/REPO[/tree/BRANCH] | http(s)://file | http(s)://dir/"""
+
+    def __init__(self, url):
+        super().__init__(url)
+        self.url = url
+        self._github = None
+        self._parse_github()
+
+    def _parse_github(self):
+        u = self.url
+        m = re.match(r"^github:(.+)$", u)
+        if m:
+            u = "https://github.com/" + m.group(1)
+            self.url = u
+        m = re.match(r"^https?://github\.com/([^/]+)/([^/]+?)(?:/tree/([^/]+))?/?$", u)
+        if m:
+            self._github = (m.group(1), m.group(2), m.group(3) or "HEAD")
+
+    def _get(self, url, method="GET"):
+        req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
+        return urllib.request.urlopen(req, timeout=30)
+
+    def _repo_info(self, owner, repo):
+        api = f"https://api.github.com/repos/{owner}/{repo}"
+        try:
+            with self._get(api) as r:
+                d = json.loads(r.read().decode())
+            return d.get("default_branch", "main"), d.get("pushed_at")
+        except Exception:
+            return "main", None
+
+    @staticmethod
+    def _iso_epoch(s):
+        if not s:
+            return 0
+        try:
+            return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").timestamp()
+        except ValueError:
+            return 0
+
+    def list(self, roots, args=None):
+        if self._github:
+            yield from self._list_github()
+        elif self._looks_like_file():
+            yield from self._list_single()
+        else:
+            yield from self._list_index(args)
+
+    def _looks_like_file(self):
+        path = urllib.parse.urlparse(self.url).path
+        return "." in os.path.basename(path)
+
+    def _list_github(self):
+        owner, repo, branch = self._github
+        default, pushed = self._repo_info(owner, repo)
+        if branch == "HEAD":
+            branch = default
+        mtime = self._iso_epoch(pushed)
+        api = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+        try:
+            with self._get(api) as r:
+                data = json.loads(r.read().decode())
+        except Exception as e:
+            print(f"slurp: github api error: {e}", file=sys.stderr)
+            return
+        for item in data.get("tree", []):
+            if item.get("type") == "blob":
+                p = item["path"]
+                yield p, p, item.get("size", 0), mtime
+
+    def _list_single(self):
+        size, mtime = 0, 0
+        try:
+            with self._get(self.url, "HEAD") as r:
+                size = int(r.headers.get("Content-Length") or 0)
+                lm = r.headers.get("Last-Modified")
+                if lm:
+                    try:
+                        mtime = datetime.strptime(
+                            lm, "%a, %d %b %Y %H:%M:%S %Z").timestamp()
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+        rel = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(self.url).path))
+        yield self.url, rel or "index", size, mtime
+
+    def _list_index(self, args=None):
+        maxdepth = args.depth if args and args.recursive else 0
+        yield from self._crawl(self.url, 0, maxdepth, {self.url})
+
+    def _crawl(self, url, level, maxdepth, seen):
+        try:
+            with self._get(url) as r:
+                html = r.read().decode("utf-8", "replace")
+        except Exception as e:
+            print(f"slurp: http error {url}: {e}", file=sys.stderr)
+            return
+        for href in re.findall(r'href=["\']([^"\'#?]+)', html):
+            if href in ("../", "./", "/") or href.startswith(("?", "#")):
+                continue
+            abs_url = urllib.parse.urldefrag(urllib.parse.urljoin(url, href))[0]
+            if abs_url in seen:
+                continue
+            seen.add(abs_url)
+            path = urllib.parse.unquote(urllib.parse.urlparse(abs_url).path)
+            if path.endswith("/"):
+                if level < maxdepth:
+                    yield from self._crawl(abs_url, level + 1, maxdepth, seen)
+                continue
+            yield abs_url, path.lstrip("/"), 0, 0
+
+    def pull(self, remote, local):
+        os.makedirs(os.path.dirname(local) or ".", exist_ok=True)
+        url = remote
+        if self._github:
+            owner, repo, branch = self._github
+            if branch == "HEAD":
+                branch, _ = self._repo_info(owner, repo)
+            url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{remote}"
+        with self._get(url) as r, open(local, "wb") as f:
+            shutil.copyfileobj(r, f)
+
+
+# --------------------------------------------------------------------------- #
+# device discovery
+# --------------------------------------------------------------------------- #
+
+def adb_devices():
+    try:
+        out = subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return []
+    devs = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devs.append(parts[0])
+    return devs
+
+
+def find_mtp_mounts():
+    res = []
+    for uid in os.listdir("/run/user"):
+        res += glob.glob(f"/run/user/{uid}/gvfs/mtp:*")
+    return res
+
+
+def resolve_mtp(name):
+    for m in find_mtp_mounts():
+        if name in os.path.basename(m):
+            return m
+    return None
+
+
+def resolve_source(spec):
+    if not spec:
+        adbs = adb_devices()
+        if len(adbs) == 1:
+            return AdbSource(adbs[0])
+        if len(adbs) > 1:
+            print("slurp: multiple adb devices; pick one with -d adb:SERIAL",
+                  file=sys.stderr)
+            return None
+        mtps = find_mtp_mounts()
+        if mtps:
+            return LocalSource(mtps[0], name=f"mtp:{os.path.basename(mtps[0])}")
+        return None
+
+    if spec == "adb":
+        adbs = adb_devices()
+        if len(adbs) == 1:
+            return AdbSource(adbs[0])
+        if len(adbs) > 1:
+            print("slurp: multiple adb devices; use adb:SERIAL", file=sys.stderr)
+        else:
+            print("slurp: no adb device", file=sys.stderr)
+        return None
+    if spec.startswith("adb:"):
+        return AdbSource(spec[4:])
+    if spec.startswith("local:"):
+        return LocalSource(spec[6:])
+    if spec.startswith("mtp:"):
+        m = resolve_mtp(spec[4:])
+        if m:
+            return LocalSource(m, name=f"mtp:{spec[4:]}")
+        print(f"slurp: mtp mount not found: {spec[4:]}", file=sys.stderr)
+        return None
+    if spec.startswith("ssh:"):
+        return SshSource(spec[4:])
+    if spec.startswith(("http://", "https://", "github:")):
+        return HttpSource(spec)
+    print(f"slurp: unknown source: {spec}", file=sys.stderr)
+    return None
+
+
+def print_devices():
+    adbs = adb_devices()
+    mtps = find_mtp_mounts()
+    print("adb devices:")
+    for s in adbs:
+        print(f"  adb:{s}")
+    if not adbs:
+        print("  (none)")
+    print("mtp mounts:")
+    for m in mtps:
+        print(f"  mtp:{os.path.basename(m)}  ({m})")
+    if not mtps:
+        print("  (none)")
+    print("other:")
+    print("  local:/path/to/dir")
+    print("  ssh:user@host")
+    print("  http(s)://file-or-dir-url")
+    print("  github:OWNER/REPO[/tree/BRANCH]")
+
+
+# --------------------------------------------------------------------------- #
+# scan / filter / sort / transform
+# --------------------------------------------------------------------------- #
+
+class Entry:
+    __slots__ = ("path", "rel", "size", "mtime", "match")
+
+    def __init__(self, path, rel, size, mtime, match=None):
+        self.path = path
+        self.rel = rel
+        self.size = size
+        self.mtime = mtime
+        self.match = match
+
+
+def roots_for(source, args):
+    if args.root:
+        return list(args.root)
+    if isinstance(source, (AdbSource, SshSource)):
+        return ADB_DEFAULT_ROOTS
+    if isinstance(source, LocalSource):
+        return [source.path]
+    return [source.url if isinstance(source, HttpSource) else "."]
+
+
+def scan(source, args):
+    for remote, rel, size, mtime in source.list(roots_for(source, args), args):
+        yield Entry(remote, rel, size, mtime)
+
+
+def resolve_types(types):
+    if not types:
+        return None
+    s = set()
+    for t in types:
+        for sub in t.split(","):
+            sub = sub.strip().lower()
+            if not sub:
+                continue
+            if sub == "all":
+                return None
+            if sub in TYPE_PRESETS:
+                s |= TYPE_PRESETS[sub]
+            else:
+                s.add(sub.lstrip("."))
+    return s
+
+
+def filter_entries(entries, args):
+    exts = resolve_types(args.type)
+    for e in entries:
+        base = os.path.basename(e.path)
+        ext = os.path.splitext(base)[1].lstrip(".").lower()
+        if exts is not None and ext not in exts:
+            continue
+        if args.glob and not fnmatch.fnmatch(base, args.glob):
+            continue
+        if args.regex and not re.search(args.regex, e.path):
+            continue
+        if args.exclude and any(re.search(x, e.path) for x in args.exclude):
+            continue
+        if args.after and e.mtime < args.after:
+            continue
+        if args.before and e.mtime > args.before:
+            continue
+        if args.min_size and e.size < args.min_size:
+            continue
+        if args.max_size and e.size > args.max_size:
+            continue
+        match = None
+        if args.match:
+            m = None
+            for pat in args.match:
+                mm = re.search(pat, e.path)
+                if mm:
+                    m = mm
+                    break
+            if m is None:
+                continue
+            match = m.group(1) if m.groups() else m.group(0)
+        e.match = match
+        yield e
+
+
+SORT_KEYS = {
+    "name": lambda e: os.path.basename(e.path).lower(),
+    "path": lambda e: e.rel.lower(),
+    "size": lambda e: e.size,
+    "mtime": lambda e: e.mtime,
+    "date": lambda e: e.mtime,
+    "ext": lambda e: os.path.splitext(e.path)[1].lower(),
+}
+
+
+def transform(src, e, args, n):
+    base = os.path.basename(e.path)
+    name, ext = os.path.splitext(base)
+    d = os.path.dirname(e.rel)
+    date = datetime.fromtimestamp(e.mtime).strftime(args.date_format)
+    fmt = dict(
+        name=name, ext=ext, base=base, dir=d, path=e.rel,
+        date=date, device=src.name, match=e.match or "",
+        n=n, size=e.size, size_h=human(e.size),
+    )
+    if args.as_template:
+        newrel = args.as_template.format(**fmt)
+    else:
+        newname = name
+        if args.prefix:
+            newname = args.prefix + newname
+        if args.suffix:
+            newname = newname + args.suffix
+        if args.tag:
+            newname = newname + "_" + args.tag
+        newrel = os.path.join(d, newname + ext)
+    if args.flatten:
+        newrel = os.path.basename(newrel)
+    return newrel
+
+
+# --------------------------------------------------------------------------- #
+# sink
+# --------------------------------------------------------------------------- #
+
+def uniquify(path):
+    d, base = os.path.split(path)
+    name, ext = os.path.splitext(base)
+    i = 1
+    while os.path.exists(path):
+        path = os.path.join(d, f"{name}.{i}{ext}")
+        i += 1
+    return path
+
+
+def run_sink(tasks, args):
+    dest = os.path.abspath(args.to)
+    tar_only = args.tar_only
+    workdir = dest
+    if tar_only:
+        workdir = tempfile.mkdtemp(prefix="slurp-")
+
+    planned = []
+    for src, remote, newrel in tasks:
+        local = os.path.join(workdir, newrel)
+        if os.path.exists(local):
+            if args.overwrite:
+                pass
+            elif args.unique:
+                local = uniquify(local)
+            else:
+                continue
+        planned.append((src, remote, local))
+
+    stats = {"found": len(tasks), "pulled": 0,
+             "skipped": len(tasks) - len(planned), "failed": 0, "bytes": 0}
+
+    def work(item):
+        src, remote, local = item
+        try:
+            src.pull(remote, local)
+            return local, os.path.getsize(local), None
+        except Exception as e:  # noqa: BLE001
+            return local, 0, str(e)
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        futs = [ex.submit(work, it) for it in planned]
+        for fut in as_completed(futs):
+            local, size, err = fut.result()
+            if err:
+                stats["failed"] += 1
+                print(f"FAIL {local}: {err}", file=sys.stderr)
+            else:
+                stats["pulled"] += 1
+                stats["bytes"] += size
+                if args.verbose:
+                    print(f"ok {local}")
+
+    if args.tar or tar_only:
+        tarname = args.tar or (dest + ".tar")
+        subprocess.run(["tar", "-cf", tarname, "-C", workdir, "."], check=True)
+        if args.verbose:
+            print(f"tarball: {tarname}")
+    if tar_only:
+        shutil.rmtree(workdir)
+    return stats
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+def parse_date(s):
+    s = s.strip()
+    now = datetime.now()
+    m = re.fullmatch(r"(\d+)\s*([dwmy])", s)
+    if m:
+        n, u = int(m.group(1)), m.group(2)
+        if u == "d":
+            return now - timedelta(days=n)
+        if u == "w":
+            return now - timedelta(weeks=n)
+        if u == "m":
+            return now - timedelta(days=30 * n)
+        if u == "y":
+            return now - timedelta(days=365 * n)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y-%m", "%Y"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    raise ValueError(f"cannot parse date: {s}")
+
+
+def parse_size(s):
+    s = s.strip().upper()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)(?:B|I?B)?", s)
+    if not m:
+        raise ValueError(f"cannot parse size: {s}")
+    n = float(m.group(1))
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+    return int(n * mult[m.group(2)])
+
+
+def human(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G", "T", "P"):
+        if n < 1024 or u == "P":
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+
+
+def print_summary(stats, args):
+    print(f"found {stats['found']} · pulled {stats['pulled']} · "
+          f"skipped {stats['skipped']} · failed {stats['failed']} · "
+          f"{human(stats['bytes'])}")
+
+
+# --------------------------------------------------------------------------- #
+# cli
+# --------------------------------------------------------------------------- #
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="slurp",
+        description="The 'get files' tool: pull files off a device or internet "
+                    "endpoint, filter, tag/rename, save to a dir or tarball.",
+        epilog=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("patterns", nargs="*", metavar="B",
+                   help="search strings/regex to flag (instances of B)")
+    p.add_argument("-d", "--device", metavar="Y",
+                   help="source: adb | adb:SERIAL | local:PATH | mtp:NAME | "
+                        "ssh:USER@HOST | http(s)://URL | github:OWNER/REPO")
+    p.add_argument("-t", "--type", action="append", metavar="X",
+                   help="file type: extension or preset (image/video/audio/all), "
+                        "comma-separated, repeatable")
+    p.add_argument("-g", "--glob", metavar="GLOB", help="filename glob (fnmatch)")
+    p.add_argument("-r", "--regex", metavar="RE", help="regex on full path")
+    p.add_argument("-m", "--match", action="append", metavar="RE",
+                   help="regex to flag; {match} = first group (repeatable, OR)")
+    p.add_argument("-x", "--exclude", action="append", metavar="RE",
+                   help="exclude paths matching RE")
+    p.add_argument("--root", action="append", metavar="PATH",
+                   help="device path(s) to scan (default: media dirs)")
+    p.add_argument("--after", metavar="DATE",
+                   help="only files modified after DATE (ISO or Nd/Nw/Nm/Ny)")
+    p.add_argument("--before", metavar="DATE",
+                   help="only files modified before DATE")
+    p.add_argument("--min-size", metavar="SIZE", help="min size (e.g. 10M, 1G)")
+    p.add_argument("--max-size", metavar="SIZE", help="max size")
+    p.add_argument("--recursive", action="store_true",
+                   help="recurse into http directory index subdirectories")
+    p.add_argument("--depth", type=int, default=3, metavar="N",
+                   help="max directory depth for --recursive (default 3)")
+    p.add_argument("--sort", choices=list(SORT_KEYS) + ["none"], default="none",
+                   help="sort selection: name/path/size/mtime/ext (default none)")
+    p.add_argument("--reverse", action="store_true", help="reverse sort order")
+    p.add_argument("--as", dest="as_template", metavar="TPL",
+                   help="rename template: {name} {ext} {base} {dir} {path} "
+                        "{date} {device} {match} {n} {size} {size_h}")
+    p.add_argument("--tag", metavar="STR", help="append _STR before extension")
+    p.add_argument("--prefix", metavar="STR", help="prepend to filename")
+    p.add_argument("--suffix", metavar="STR", help="append to filename (before ext)")
+    p.add_argument("--date-format", default="%Y%m%d", metavar="FMT",
+                   help="strftime for {date} (default %%Y%%m%%d)")
+    p.add_argument("--flatten", action="store_true",
+                   help="ignore directory structure")
+    p.add_argument("-o", "--to", default="./slurp", metavar="Z",
+                   help="target directory (default ./slurp)")
+    p.add_argument("--tar", metavar="FILE", help="also write a tarball of the result")
+    p.add_argument("--tar-only", action="store_true",
+                   help="write tarball only, no directory")
+    p.add_argument("--overwrite", action="store_true", help="overwrite existing files")
+    p.add_argument("--unique", action="store_true",
+                   help="rename collisions instead of skipping")
+    p.add_argument("-j", "--jobs", type=int, default=4, metavar="N",
+                   help="parallel pull threads (default 4)")
+    p.add_argument("-n", "--dry-run", "--list", dest="dry_run", action="store_true",
+                   help="list what would be pulled, pull nothing")
+    p.add_argument("--list-devices", action="store_true",
+                   help="list available sources and exit")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="print each file as it is pulled")
+    p.add_argument("-q", "--quiet", action="store_true", help="suppress summary")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+
+    if args.list_devices:
+        print_devices()
+        return 0
+
+    args.match = (args.match or []) + list(args.patterns)
+
+    try:
+        args.after = parse_date(args.after) if args.after else None
+        args.before = parse_date(args.before) if args.before else None
+        args.min_size = parse_size(args.min_size) if args.min_size else None
+        args.max_size = parse_size(args.max_size) if args.max_size else None
+    except ValueError as e:
+        print(f"slurp: {e}", file=sys.stderr)
+        return 2
+
+    source = resolve_source(args.device)
+    if source is None:
+        print("slurp: no source (see --list-devices)", file=sys.stderr)
+        return 2
+
+    entries = list(filter_entries(scan(source, args), args))
+    if args.sort != "none":
+        entries.sort(key=SORT_KEYS[args.sort], reverse=args.reverse)
+
+    tasks = []
+    counter = itertools.count(1)
+    for e in entries:
+        tasks.append((source, e.path, transform(source, e, args, next(counter))))
+
+    if args.dry_run:
+        for src, remote, newrel in tasks:
+            print(f"{src.name}: {remote} -> {newrel}")
+        print(f"{len(tasks)} file(s) would be pulled")
+        return 0
+
+    if not tasks:
+        print("slurp: 0 files matched", file=sys.stderr)
+        return 0
+
+    stats = run_sink(tasks, args)
+    if not args.quiet:
+        print_summary(stats, args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

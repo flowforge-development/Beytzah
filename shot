@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# shot — screenshots with pixel geometry (spectacle).
+#   shot [out.png]                    full desktop
+#   shot -m [out.png]                 current monitor (origin from pointer)
+#   shot -w [out.png]                 window under cursor
+#   shot -r [out.png]                 interactive region
+#   shot --window PATTERN [out.png]   focus + capture exact client pixels
+#   shot --active [out.png]           active window
+#   shot --crop X,Y,W,H [out.png]     crop from a full capture
+#   flags: --cursor --json
+set -euo pipefail
+
+DIR="$(dirname "$(readlink -f "$0")")"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
+mkdir -p "$STATE_DIR"
+LEDGER="$STATE_DIR/shots.log"
+
+mode=full; out=""; cursor=0; json=0; win=""; crop=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m|--monitor) mode=monitor; shift ;;
+    -w) mode=under; shift ;;
+    -r) mode=interactive; shift ;;
+    --window) mode=window; win="${2:?--window needs a pattern}"; shift 2 ;;
+    --active) mode=active; shift ;;
+    --crop) mode=crop; crop="${2:?--crop needs X,Y,W,H}"; shift 2 ;;
+    --cursor) cursor=1; shift ;;
+    --json) json=1; shift ;;
+    -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
+    -*) echo "shot: unknown flag $1" >&2; exit 2 ;;
+    *) out="$1"; shift ;;
+  esac
+done
+
+out="${out:-/tmp/opencode/shot-$(date +%Y%m%d-%H%M%S).png}"
+mkdir -p "$(dirname "$out")"
+
+geom=""
+case "$mode" in
+  window)
+    geom=$("$DIR/wm" geom "$win") || exit 1
+    "$DIR/wm" focus "$win" >/dev/null || exit 1
+    sleep 0.2
+    ;;
+  active)
+    geom=$("$DIR/wm" active) || exit 1
+    ;;
+  crop)
+    IFS=, read -r cx cy cw ch <<< "$crop"
+    [ -n "${cw:-}" ] || { echo "shot: --crop needs X,Y,W,H" >&2; exit 2; }
+    tmp="${out%.png}-full.png"
+    spectacle -b -n -f -o "$tmp"
+    magick "$tmp" -crop "${cw}x${ch}+${cx}+${cy}" +repage "$out"
+    rm -f "$tmp"
+    ;;
+esac
+
+if [ "$mode" != crop ]; then
+  args=(-b -n -o "$out")
+  [ "$cursor" = 1 ] && args+=(-p)
+  case "$mode" in
+    full) args+=(-f) ;;
+    monitor) args+=(-m) ;;
+    under) args+=(-u) ;;
+    interactive) args+=(-r) ;;
+    active) args+=(-a -S -e) ;;
+    window) args+=(-a -S -e) ;;
+  esac
+  spectacle "${args[@]}"
+fi
+
+[ -s "$out" ] || { echo "shot: no image written" >&2; exit 1; }
+read -r w h <<< "$(identify -format '%w %h' "$out")"
+
+origin="0,0"
+mismatch=0
+case "$mode" in
+  window|active)
+    origin=$(jq -r '"\(.cx),\(.cy)"' <<< "$geom")
+    ew=$(jq -r '.cw' <<< "$geom"); eh=$(jq -r '.ch' <<< "$geom")
+    [ "$w" = "$ew" ] && [ "$h" = "$eh" ] || mismatch=1
+    ;;
+  crop) origin="$cx,$cy" ;;
+  monitor)
+    pos=$("$DIR/mouse" pos 2>/dev/null || true)
+    if [ -n "$pos" ]; then
+      origin=$(python3 - "$pos" <<'EOF'
+import sys
+px, py = map(int, sys.argv[1].split())
+import subprocess
+out = subprocess.run(["screen"], capture_output=True, text=True).stdout
+for line in out.splitlines():
+    name, x, y, wh = line.split()
+    w, h = map(int, wh.split("x"))
+    if x <= px < x + w and y <= py < y + h:
+        print(f"{x},{y}"); break
+else:
+    print("0,0")
+EOF
+)
+    fi
+    ;;
+esac
+
+printf '%s\t%s\t%s\t%sx%s\t%s\t%s\n' \
+  "$(date -Is)" "${OPENCODE_SESSION_ID:-}" "$mode" "$w" "$h" "$origin" "$out" >> "$LEDGER"
+
+if [ "$json" = 1 ]; then
+  jq -n --arg path "$out" --arg mode "$mode" \
+        --argjson w "$w" --argjson h "$h" \
+        --arg origin "$origin" --argjson mismatch "$mismatch" \
+        '{path:$path, mode:$mode, width:$w, height:$h, origin:$origin, size_mismatch:$mismatch}'
+else
+  echo "$out"
+  echo "size: ${w} x ${h}  origin: ${origin}${mismatch:+}"
+  [ "$mismatch" = 1 ] && echo "warning: capture size differs from window geometry" >&2 || true
+fi

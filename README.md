@@ -45,6 +45,46 @@ addcmd foo.py
 | `status` | `status.sh` | universal prober: files (size/growth/age), dirs, processes (name or pid), systemd units, URLs, sqlite row counts, or any shell probe; watch mode `-w`, JSON `-j`, quiet `-q` |
 | `nosleep` | `nosleep.sh` | holds `systemd-inhibit` (sleep + idle + lid) so long jobs finish; `start`/`status`/`stop` |
 
+## Ophanim — the desktop body
+
+Ezekiel 1: wheels within wheels, rims full of eyes, that go straight forward and
+turn not. That is the design brief: **see, move, and go where you are aimed.**
+
+`ofan` is the front door. The rule it enforces is the whole point:
+
+> **Structured interface first, pixels last.** If an app speaks CDP, read its
+> DOM — exact text, exact element boxes, no OCR, no coordinate guessing. Take a
+> screenshot only when nothing else can answer.
+
+Everything reports geometry with the image, because a screenshot without its
+origin is a lie waiting to become a misclick.
+
+| command | file | what it does |
+|---|---|---|
+| `ofan` | `ofan` | dispatcher: `see` `win` `dom` `move` `click` `type` `pos` `wheel` `doctor` `selftest` |
+| `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
+| `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `focus` (unminimize + activate) |
+| `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `eval`, `click CSS`, `fill`, `type`, `scroll`, `shot`; refuses to guess between multiple endpoints |
+| `mouse` | `mouse` | closed-loop absolute move from real cursor position; `click left/right/middle`; `type` |
+| `wheel` | `wheel` | scroll notches via a short-lived uinput device (no daemon) |
+| `cursorpos` | `cursorpos` | the real pointer position from KWin, one probe, `X Y` |
+| `screen` | `screen` | monitor geometry for coordinate math |
+| `doctor` | `doctor` | read-only check of every dependency; `body: ready` or a named failure |
+| `selftest` | `selftest` | proves the body: 3 points ≤2 px, capture geometry match, window control; `--live` to run, dry by default |
+
+Needs KDE Plasma 6 (KWin scripting), `ydotool`, `spectacle`, ImageMagick, `jq`,
+and python3 with `websockets` for `cdp`.
+
+### Next
+
+- **Human-mouse layer** — paths and timing that match a human hand, so automated
+  and manual sessions are indistinguishable. Minimum-jerk path, Fitts's-law
+  duration, log-normal dwell. Humanize the path, never the result: the closed
+  loop still lands within 2 px. Details in `friction.md` F31.
+- **Drag** — `mouse down/up` so press-hold-release exists at all.
+- **Wheel verification** — device works; scroll not yet observed in an app.
+- **OCR / AT-SPI** — text for native apps, where CDP cannot reach.
+
 ## House rules
 
 - **One file, one job.** If a piece starts doing two jobs, split it.

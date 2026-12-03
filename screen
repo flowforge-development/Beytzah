@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# screen — print monitor geometry for coordinate math.
+# Output: <name> <x> <y> <WxH>  (one line per output)
+#   -h  this
+case "${1:-}" in -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;; esac
+kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '
+  /^Output:/ { name=$3 }
+  /Geometry:/ { gsub(/,/, " ", $2); print name, $2, $3 }
+'

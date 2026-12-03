@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""cdp — talk to a Chromium/Electron DevTools endpoint (no pixels, no OS input).
+
+  cdp tabs                          list page targets
+  cdp text [--match S] [--max N]    visible text of the tab
+  cdp eval EXPR                     evaluate JS, print JSON
+  cdp click CSS [--index N]         click element center via Input domain
+  cdp fill CSS TEXT                 set input value + fire input/change
+  cdp type TEXT                     insert text into focused element
+  cdp scroll [CSS] --dy N [--dx N]  scroll page or element
+  cdp shot [out.png]                tab screenshot (Page.captureScreenshot)
+  cdp nav URL                       navigate the tab
+
+Target: --port P (default: scan 9222,9225,9223,9229) --match S selects tab.
+Apps must be launched with --remote-debugging-port=P. Electron accepts it too.
+"""
+import base64
+import json
+import os
+import struct
+import sys
+import urllib.request
+
+DEFAULT_PORTS = (9222, 9225, 9223, 9229)
+
+
+def die(msg, code=1):
+    print(f"cdp: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def http_json(port, path, timeout=1.5):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def find_port(explicit=None):
+    if explicit:
+        try:
+            http_json(explicit, "/json/version", timeout=0.3)
+            return explicit
+        except Exception:
+            die(f"nothing listening on {explicit}")
+    live = []
+    for p in DEFAULT_PORTS:
+        try:
+            http_json(p, "/json/version", timeout=0.25)
+            live.append(p)
+        except Exception:
+            continue
+    if not live:
+        die("no DevTools endpoint; launch the app with --remote-debugging-port=9222")
+    if len(live) > 1:
+        # Never guess which app to drive.
+        die("multiple endpoints " + ",".join(map(str, live)) + "; pass --port P")
+    return live[0]
+
+
+def pages(port):
+    return [t for t in http_json(port, "/json/list") if t.get("type") == "page"]
+
+
+def pick(port, match=None, index=0):
+    targets = pages(port)
+    if match:
+        targets = [t for t in targets if match.lower() in (t.get("url", "") + " " + t.get("title", "")).lower()]
+    if not targets:
+        die("no matching page target")
+    if index >= len(targets):
+        die(f"index {index} out of range ({len(targets)} targets)")
+    return targets[index]
+
+
+class WS:
+    def __init__(self, url):
+        from websockets.sync.client import connect
+        self.ws = connect(url, max_size=64 << 20, open_timeout=5)
+        self.n = 0
+
+    def call(self, method, params=None, timeout=15):
+        self.n += 1
+        mid = self.n
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self.ws.recv(timeout=timeout))
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    die(f"{method}: {msg['error'].get('message')}")
+                return msg.get("result", {})
+
+    def eval(self, expr):
+        r = self.call("Runtime.evaluate", {
+            "expression": expr, "returnByValue": True, "awaitPromise": True,
+        })
+        if r.get("exceptionDetails"):
+            die("JS: " + json.dumps(r["exceptionDetails"].get("exception", {}).get("description", "error")))
+        return r.get("result", {}).get("value")
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def js_str(s):
+    return json.dumps(s)
+
+
+def rect_js(sel, index):
+    return f"""(() => {{
+      const els = document.querySelectorAll({js_str(sel)});
+      const el = els[{index}];
+      if (!el) return {{error: "no match for " + {js_str(sel)}}};
+      el.scrollIntoView({{block: "center", inline: "center"}});
+      const r = el.getBoundingClientRect();
+      return {{x: r.x + r.width / 2, y: r.y + r.height / 2,
+               w: r.width, h: r.height, tag: el.tagName,
+               text: (el.innerText || el.value || "").slice(0, 200)}};
+    }})()"""
+
+
+def main(argv):
+    port = os.environ.get("CDP_PORT")
+    if "--port" in argv:
+        i = argv.index("--port")
+        port = argv[i + 1]
+        del argv[i:i + 2]
+        port = int(port)
+    match = None
+    if "--match" in argv:
+        i = argv.index("--match")
+        match = argv[i + 1]
+        del argv[i:i + 2]
+    index = 0
+    if "--index" in argv:
+        i = argv.index("--index")
+        index = int(argv[i + 1])
+        del argv[i:i + 2]
+    as_json = "--json" in argv
+    if as_json:
+        argv.remove("--json")
+    maxchars = 12000
+    if "--max" in argv:
+        i = argv.index("--max")
+        maxchars = int(argv[i + 1])
+        del argv[i:i + 2]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+
+    cmd, rest = argv[0], argv[1:]
+    port = find_port(port)
+
+    if cmd == "tabs":
+        out = []
+        for i, t in enumerate(pages(port)):
+            out.append({"i": i, "title": t.get("title", ""), "url": t.get("url", ""), "id": t.get("id", "")})
+        if as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            for t in out:
+                print(f"{t['i']}\t{t['title'][:60]}\t{t['url'][:100]}")
+        return 0
+
+    target = pick(port, match, index)
+    ws = WS(target["webSocketDebuggerUrl"])
+    try:
+        if cmd == "text":
+            val = ws.eval("""(() => ({
+              title: document.title,
+              url: location.href,
+              text: (document.body ? document.body.innerText : "").replace(/\\n{3,}/g, "\\n\\n")
+            }))()""")
+            text = (val or {}).get("text", "")[:maxchars]
+            if as_json:
+                print(json.dumps({"title": val.get("title"), "url": val.get("url"),
+                                  "length": len(text), "text": text}, indent=2))
+            else:
+                print(text)
+            return 0
+
+        if cmd == "eval":
+            if not rest:
+                die("eval needs EXPR")
+            val = ws.eval(" ".join(rest))
+            print(json.dumps(val, indent=2) if as_json else (val if isinstance(val, str) else json.dumps(val)))
+            return 0
+
+        if cmd == "click":
+            if not rest:
+                die("click needs CSS selector")
+            r = ws.eval(rect_js(rest[0], index))
+            if not r or "error" in r:
+                die((r or {}).get("error", "element not found"))
+            x, y = r["x"], r["y"]
+            for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+                ws.call("Input.dispatchMouseEvent", {
+                    "type": typ, "x": x, "y": y, "button": "left",
+                    "buttons": 1 if typ == "mousePressed" else 0, "clickCount": 1,
+                })
+            print(json.dumps({"clicked": rest[0], "x": round(x), "y": round(y), "tag": r["tag"]})
+                  if as_json else f"clicked {rest[0]} at {round(x)},{round(y)} ({r['tag']})")
+            return 0
+
+        if cmd == "fill":
+            if len(rest) < 2:
+                die("fill needs CSS TEXT")
+            sel, text = rest[0], " ".join(rest[1:])
+            ok = ws.eval(f"""(() => {{
+              const el = document.querySelector({js_str(sel)});
+              if (!el) return false;
+              el.focus();
+              const proto = el instanceof HTMLTextAreaElement
+                ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              Object.getOwnPropertyDescriptor(proto, "value").set.call(el, {js_str(text)});
+              el.dispatchEvent(new Event("input", {{bubbles: true}}));
+              el.dispatchEvent(new Event("change", {{bubbles: true}}));
+              return true;
+            }})()""")
+            if not ok:
+                die(f"no match for {sel}")
+            print(f"filled {sel} ({len(text)} chars)")
+            return 0
+
+        if cmd == "type":
+            if not rest:
+                die("type needs TEXT")
+            ws.call("Input.insertText", {"text": " ".join(rest)})
+            print(f"typed {len(' '.join(rest))} chars")
+            return 0
+
+        if cmd == "scroll":
+            dy = dx = 0
+            rest = list(rest)
+            if "--dy" in rest:
+                i = rest.index("--dy"); dy = int(rest[i + 1]); del rest[i:i + 2]
+            if "--dx" in rest:
+                i = rest.index("--dx"); dx = int(rest[i + 1]); del rest[i:i + 2]
+            if rest:
+                ws.eval(f"""(() => {{
+                  const el = document.querySelector({js_str(rest[0])});
+                  if (!el) return false;
+                  el.scrollBy({dx}, {dy}); return true;
+                }})()""")
+                what = rest[0]
+            else:
+                ws.eval(f"window.scrollBy({dx}, {dy}); true")
+                what = "page"
+            print(f"scrolled {what} by {dx},{dy}")
+            return 0
+
+        if cmd == "nav":
+            if not rest:
+                die("nav needs URL")
+            ws.call("Page.enable")
+            ws.call("Page.navigate", {"url": rest[0]})
+            print(f"navigated {rest[0]}")
+            return 0
+
+        if cmd == "shot":
+            out = rest[0] if rest else f"/tmp/opencode/cdp-{os.getpid()}.png"
+            r = ws.call("Page.captureScreenshot", {"format": "png"})
+            data = base64.b64decode(r["data"])
+            with open(out, "wb") as f:
+                f.write(data)
+            import subprocess
+            dims = subprocess.run(["identify", "-format", "%w %h", out],
+                                  capture_output=True, text=True).stdout.strip()
+            print(json.dumps({"path": out, "size": dims, "bytes": len(data)})
+                  if as_json else f"{out}  {dims}  {len(data)} bytes")
+            return 0
+
+        die(f"unknown command {cmd}")
+    finally:
+        ws.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

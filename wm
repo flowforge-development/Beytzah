@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# wm — window control via KWin scripting (list, geometry, focus).
+#   wm list [PATTERN]       list windows (class, caption, client rect, frame, minimized, desktops)
+#   wm geom PATTERN         first match as JSON: frame + client geometry
+#   wm focus PATTERN        unminimize + activate first match, verify
+set -euo pipefail
+
+STATE="${XDG_RUNTIME_DIR:-/tmp}/beytzah"
+mkdir -p "$STATE"
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  list|geom|focus|active) ;;
+  -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
+  *) sed -n '2,6p' "$0"; exit 2 ;;
+esac
+
+pattern="${1:-.}"
+# escape for a JS string + regex literal
+esc=$(printf '%s' "$pattern" | sed 's/\\/\\\\/g; s/"/\\"/g')
+tok="$$$RANDOM"
+script="$STATE/wm_$tok.js"
+
+cat > "$script" <<EOF
+const pat = new RegExp("$esc", "i");
+const tok = "$tok";
+const mode = "$cmd";
+let first = null;
+const wins = mode === "active" ? [workspace.activeWindow].filter(function (w) { return !!w; }) : workspace.windowList();
+for (const w of wins) {
+  const cls = String(w.resourceClass || "");
+  const cap = String(w.caption || "");
+  if (mode !== "active" && !pat.test(cls) && !pat.test(cap)) continue;
+  const f = w.frameGeometry, c = w.clientGeometry;
+  let desks = "";
+  try { desks = w.desktops ? w.desktops.map(function (d) { return d.name; }).join(",") : ""; } catch (e) {}
+  console.log("WM_$tok " + JSON.stringify({
+    cls: cls, cap: cap,
+    cx: c.x, cy: c.y, cw: c.width, ch: c.height,
+    fx: f.x, fy: f.y, fw: f.width, fh: f.height,
+    min: w.minimized ? 1 : 0, desks: desks
+  }));
+  if (!first) first = w;
+}
+if (mode === "focus" && first) {
+  first.minimized = false;
+  workspace.activeWindow = first;
+  console.log("WM_$tok " + JSON.stringify({ focused: String(first.caption || "") }));
+}
+EOF
+
+since=$(date +%s)
+name="wm_${tok}"
+qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$script" "$name" >/dev/null
+qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null
+
+lines=""
+for _ in $(seq 1 30); do
+  lines=$(journalctl --user -b --since "@$((since - 1))" -o cat 2>/dev/null | grep "WM_$tok " || true)
+  [ -n "$lines" ] && break
+  sleep 0.03
+done
+qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1 || true
+
+[ -n "$lines" ] || { echo "wm: no matching window" >&2; exit 1; }
+clean=$(printf '%s\n' "$lines" | sed "s/.*WM_$tok //")
+
+case "$cmd" in
+  list)
+    printf '%s\n' "$clean" | jq -r '"\(.cls)\t\(.cap)\t\(.cx),\(.cy) \(.cw)x\(.ch)\tmin=\(.min)\t\(.desks)"'
+    ;;
+  geom|active)
+    printf '%s\n' "$clean" | head -1 | jq '.'
+    ;;
+  focus)
+    printf '%s\n' "$clean" | jq -s 'map(select(.focused)) | .[0] // .[0]'
+    ;;
+esac
