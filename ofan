@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
 # ofan — Ophanim: the body the agent wears on the desktop.
-#   ofan state         where am I: pointer, monitor, window, targets, budget
-#   ofan see    ...    screenshot with real pixel geometry   (shot)
-#   ofan win    ...    list / geom / focus windows            (wm)
-#   ofan dom    ...    read and drive a web/Electron app      (cdp)
-#   ofan move X Y      put the pointer at a global point      (mouse)
-#   ofan click [BTN] [at X Y]   click, atomically, if asked   (mouse)
-#   ofan down|up [BTN]         hold or release only            (mouse)
-#   ofan drag X1 Y1 X2 Y2      press, move, release            (mouse)
-#   ofan key    CHORD...       ctrl+c / ctrl+shift+t / Return     (mouse, OS-level)
-#   ofan type   TEXT   keyboard input                         (mouse)
-#   ofan key    CHORD  ctrl+c / ctrl+shift+t / Return / Tab      (mouse)
-#   ofan pos           real cursor position                   (mouse)
-#   ofan wheel  N      scroll notches                         (wheel)
-#   ofan doctor        check every dependency                 (doctor)
-#   ofan selftest      prove the body works                   (selftest)
+#   ofan state                 where am I: pointer, monitor, window, targets, budget
+#   ofan see    ...            screenshot with real pixel geometry   (shot)
+#   ofan win    list|geom|under|active|focus ...   windows            (wm)
+#   ofan dom    tabs|text|box|eval|click|fill|key|focus|scroll|shot|nav  (cdp)
+#   ofan move X Y              put the pointer at a global point      (mouse)
+#   ofan click [BTN] [at X Y]  click, atomically, if asked            (mouse)
+#   ofan down|up [BTN]         hold or release only                   (mouse)
+#   ofan drag X1 Y1 X2 Y2      press, move, release                   (mouse)
+#   ofan key    CHORD...       OS-level: ctrl+c, ctrl+shift+t, Return  (mouse)
+#   ofan type   TEXT           keyboard text input                    (mouse)
+#   ofan pos                   real cursor position                   (mouse)
+#   ofan wheel  N              scroll notches, positive = down        (wheel)
+#   ofan doctor                check every dependency                 (doctor)
+#   ofan selftest              prove the body works                   (selftest)
 #
-#   --json   one envelope on stdout: {ok,verb,data} or {ok,verb,error,msg}
-#
-# Exit codes: 0 ok · 1 usage · 2 precondition/contention · 3 no match
-#             4 denied · 5 failed
 #
 # Rule: prefer dom over see. Pixels are the fallback, not the default.
 set -euo pipefail

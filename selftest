@@ -33,7 +33,7 @@ for frac in 25 50 75; do
   pts+=("$(( MX + SW * frac / 100 )),$(( MY + SH * frac / 100 ))")
 done
 
-echo "selftest  cursor=$start  monitor=$MON ${SW}x${SH}+${MX}+${MY}  mode=$([ $LIVE = 1 ] && echo live || echo dry)"
+echo "selftest  cursor=$start  target=$MON ${SW}x${SH}+${MX}+${MY}  mode=$([ $LIVE = 1 ] && echo live || echo dry)"
 echo "  plan: ${pts[*]}"
 [ -n "$CLICK" ] && echo "  click: $CLICK (opt-in)"
 
