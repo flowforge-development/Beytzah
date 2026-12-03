@@ -61,8 +61,8 @@ origin is a lie waiting to become a misclick.
 
 | command | file | what it does |
 |---|---|---|
-| `ofan` | `ofan` | dispatcher: `see` `win` `dom` `move` `click` `type` `pos` `wheel` `doctor` `selftest` |
-| `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
+| `ofan` | `ofan` | dispatcher: `state` `see` `win` `dom` `move` `click` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
+| `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `-w`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
 | `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `focus` (unminimize + activate) |
 | `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `eval`, `click CSS`, `fill`, `type`, `scroll`, `shot`; refuses to guess between multiple endpoints |
 | `mouse` | `mouse` | closed-loop absolute move from real cursor position; `click left/right/middle`; `type` |

@@ -40,7 +40,7 @@ def find_port(explicit=None):
             http_json(explicit, "/json/version", timeout=0.3)
             return explicit
         except Exception:
-            die(f"nothing listening on {explicit}")
+            die(f"nothing listening on {explicit}", 2)
     live = []
     for p in DEFAULT_PORTS:
         try:
@@ -49,10 +49,10 @@ def find_port(explicit=None):
         except Exception:
             continue
     if not live:
-        die("no DevTools endpoint; launch the app with --remote-debugging-port=9222")
+        die("no DevTools endpoint; launch the app with --remote-debugging-port=9222", 2)
     if len(live) > 1:
         # Never guess which app to drive.
-        die("multiple endpoints " + ",".join(map(str, live)) + "; pass --port P")
+        die("multiple endpoints " + ",".join(map(str, live)) + "; pass --port P", 2)
     return live[0]
 
 
@@ -65,9 +65,9 @@ def pick(port, match=None, index=0):
     if match:
         targets = [t for t in targets if match.lower() in (t.get("url", "") + " " + t.get("title", "")).lower()]
     if not targets:
-        die("no matching page target")
+        die("no matching page target", 3)
     if index >= len(targets):
-        die(f"index {index} out of range ({len(targets)} targets)")
+        die(f"index {index} out of range ({len(targets)} targets)", 3)
     return targets[index]
 
 
@@ -85,7 +85,7 @@ class WS:
             msg = json.loads(self.ws.recv(timeout=timeout))
             if msg.get("id") == mid:
                 if "error" in msg:
-                    die(f"{method}: {msg['error'].get('message')}")
+                    die(f"{method}: {msg['error'].get('message')}", 5)
                 return msg.get("result", {})
 
     def eval(self, expr):
@@ -93,7 +93,7 @@ class WS:
             "expression": expr, "returnByValue": True, "awaitPromise": True,
         })
         if r.get("exceptionDetails"):
-            die("JS: " + json.dumps(r["exceptionDetails"].get("exception", {}).get("description", "error")))
+            die("JS: " + json.dumps(r["exceptionDetails"].get("exception", {}).get("description", "error")), 5)
         return r.get("result", {}).get("value")
 
     def close(self):
@@ -192,7 +192,7 @@ def main(argv):
                 die("click needs CSS selector")
             r = ws.eval(rect_js(rest[0], index))
             if not r or "error" in r:
-                die((r or {}).get("error", "element not found"))
+                die((r or {}).get("error", "element not found"), 3)
             x, y = r["x"], r["y"]
             for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
                 ws.call("Input.dispatchMouseEvent", {
@@ -219,7 +219,7 @@ def main(argv):
               return true;
             }})()""")
             if not ok:
-                die(f"no match for {sel}")
+                die(f"no match for {sel}", 3)
             print(f"filled {sel} ({len(text)} chars)")
             return 0
 

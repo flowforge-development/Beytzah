@@ -10,7 +10,7 @@ mkdir -p "$STATE"
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  list|geom|focus|active) ;;
+  list|geom|focus|active|under) ;;
   -h|--help) awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit 0 ;;
   *) sed -n '2,6p' "$0"; exit 2 ;;
 esac
@@ -26,11 +26,20 @@ const pat = new RegExp("$esc", "i");
 const tok = "$tok";
 const mode = "$cmd";
 let first = null;
-const wins = mode === "active" ? [workspace.activeWindow].filter(function (w) { return !!w; }) : workspace.windowList();
+const wins = mode === "active" ? [workspace.activeWindow].filter(function (w) { return !!w; })
+  : mode === "under" ? (function () {
+      const p = workspace.cursorPos, hits = [];
+      for (const w of workspace.windowList()) {
+        const c = w.clientGeometry;
+        if (p.x >= c.x && p.x < c.x + c.width && p.y >= c.y && p.y < c.y + c.height) hits.push(w);
+      }
+      return hits.slice(-1);          // topmost window containing the pointer
+    })()
+  : workspace.windowList();
 for (const w of wins) {
   const cls = String(w.resourceClass || "");
   const cap = String(w.caption || "");
-  if (mode !== "active" && !pat.test(cls) && !pat.test(cap)) continue;
+  if (mode !== "active" && mode !== "under" && !pat.test(cls) && !pat.test(cap)) continue;
   const f = w.frameGeometry, c = w.clientGeometry;
   let desks = "";
   try { desks = w.desktops ? w.desktops.map(function (d) { return d.name; }).join(",") : ""; } catch (e) {}
@@ -62,14 +71,14 @@ for _ in $(seq 1 30); do
 done
 qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null 2>&1 || true
 
-[ -n "$lines" ] || { echo "wm: no matching window" >&2; exit 1; }
+[ -n "$lines" ] || { echo "wm: no matching window" >&2; exit 3; }
 clean=$(printf '%s\n' "$lines" | sed "s/.*WM_$tok //")
 
 case "$cmd" in
   list)
     printf '%s\n' "$clean" | jq -r '"\(.cls)\t\(.cap)\t\(.cx),\(.cy) \(.cw)x\(.ch)\tmin=\(.min)\t\(.desks)"'
     ;;
-  geom|active)
+  geom|active|under)
     printf '%s\n' "$clean" | head -1 | jq '.'
     ;;
   focus)

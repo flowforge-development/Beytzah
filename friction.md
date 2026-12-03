@@ -321,3 +321,59 @@ from the model is the general one.
 Constraint: this sits under the controller, not inside it. The closed loop must
 still land within 2 px — humanize the *path*, never the *result*.
 Status: open (requirement recorded)
+
+---
+
+## Convergence pass (the interface was the friction)
+
+### F32 — Every tool failed differently; none of it machine-readable
+`wm` exited 1 for no-match, `mouse` exited 1 for bad input *and* for failed
+convergence, `cdp` exited 1 for everything. A caller could not distinguish "no
+such window" from "permission denied" without string-matching prose. I called
+this cosmetic when it was proposed. It was not: the consumer is not this one
+session, it is every fresh context that has to rediscover the shapes.
+Fix: `ofan` owns the schema, tools keep their jobs.
+- `--json` emits exactly one envelope on stdout:
+  `{ok:true,verb,data}` or `{ok:false,verb,error,msg}`
+- fixed exit taxonomy: 0 ok · 1 usage · 2 precondition/contention ·
+  3 no match · 4 denied · 5 failed
+- the verb table in `ofan` is the normalizer: TSV from `wm list`/`dom tabs`
+  becomes objects, `dom text` becomes `{text}`, `move` reads the verified state
+  file, `doctor`/`selftest` are `data:null` with the exit code carrying truth.
+Status: fixed
+
+### F33 — No single answer to "where am I"
+A fresh session needed five calls (pos, screen, active, list, endpoint scan)
+and still had to reconcile monitor origins by hand.
+Fix: `ofan state` — pointer, monitor under pointer, focused window with client
+rect, window count, CDP endpoints, shot budget. One call, read-only, both human
+and `--json`. Verified: `pointer 666 994 · DVI-D-1 1680x1050+0+30 ·
+org.kde.konsole 1680x1026+0+54 · 16 windows · 9222,9225,9223 · shots 6`.
+Status: fixed
+
+### F34 — Move-then-click is two calls with a race between them
+Anything (a human, a notification, a focus change) can move the pointer between
+`move` and `click`, and the click lands wherever it landed.
+Fix: `ofan click [btn] at X Y` — slam, re-read position immediately before
+press, refuse if drift > 2 px (exit 2). One transaction, no window to lose.
+Verified: unreachable target refuses and does not click.
+Limitation: proves the pointer was on target at press time, not that the UI
+changed. Effect verification (before/after capture diff) is still manual.
+Status: fixed (position) / open (effect)
+
+### F35 — spectacle could open an interactive selector and hang forever
+`shot -w` used `spectacle -u`. It can fall back to "click and drag to select a
+region", which sat on screen waiting for a hand that does not exist. `-r` was
+also reachable by an agent.
+Cause: delegating target resolution to a human-oriented tool.
+Fix: `wm under` (KWin clientGeometry contains cursorPos, topmost) + focus +
+`-a -S -e`, so `-w` never asks. `-r` now requires `OFAN_HUMAN=1`. Every
+`spectacle` call is wrapped in `timeout` (default 20 s, `SHOT_TIMEOUT`) and a
+timeout is exit 5, not a hang.
+Verified: `ofan --json see -w` -> 1680x1026 origin 0,54 mismatch 0, 1.4 s, no
+prompt; `ofan see -r` refuses with usage.
+Status: fixed
+
+Also caught in passing: `see -w`'s origin printed 0,0 for a window at 0,54 —
+the third instance of one bug (origin hardcoded per-mode instead of derived).
+The geometry branch is now keyed on the same set as the capture branch.

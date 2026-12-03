@@ -1,36 +1,148 @@
 #!/usr/bin/env bash
 # ofan — Ophanim: the body the agent wears on the desktop.
+#   ofan state         where am I: pointer, monitor, window, targets, budget
 #   ofan see    ...    screenshot with real pixel geometry   (shot)
 #   ofan win    ...    list / geom / focus windows            (wm)
 #   ofan dom    ...    read and drive a web/Electron app      (cdp)
 #   ofan move X Y      put the pointer at a global point      (mouse)
-#   ofan click  ...    left|right|middle                      (mouse)
+#   ofan click [BTN] [at X Y]   click, atomically, if asked   (mouse)
 #   ofan type   TEXT   keyboard input                         (mouse)
 #   ofan pos           real cursor position                   (mouse)
 #   ofan wheel  N      scroll notches                         (wheel)
 #   ofan doctor        check every dependency                 (doctor)
 #   ofan selftest      prove the body works                   (selftest)
 #
+#   --json   one envelope on stdout: {ok,verb,data} or {ok,verb,error,msg}
+#
+# Exit codes: 0 ok · 1 usage · 2 precondition/contention · 3 no match
+#             4 denied · 5 failed
+#
 # Rule: prefer dom over see. Pixels are the fallback, not the default.
 set -euo pipefail
 
 DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
 
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
+
+JSON=0
+argv=()
+for a in "$@"; do
+  case "$a" in
+    --json) JSON=1 ;;
+    *) argv+=("$a") ;;
+  esac
+done
+if [ "${#argv[@]}" -gt 0 ]; then set -- "${argv[@]}"; else set --; fi
+[ "${OFAN_JSON:-0}" = 1 ] && JSON=1
 
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 
+envelope_err() { # code error msg
+  if [ "$JSON" = 1 ]; then
+    jq -cn --arg v "$cmd" --arg e "$2" --arg m "$3" \
+      '{ok:false,verb:$v,error:$e,msg:$m}'
+  else
+    printf 'ofan %s: %s\n' "$cmd" "$3" >&2
+  fi
+  exit "$1"
+}
+
+# ---------- state: the one call that answers "where am I" ----------
+
+state_data() {
+  local pos px py mon mname mx my mw mh act acls acap ax ay aw ah
+  local wins eps budget
+  pos=$("$DIR/mouse" pos 2>/dev/null) || pos=""
+  if [[ "$pos" =~ ^-?[0-9]+[[:space:]]+-?[0-9]+$ ]]; then
+    px=${pos% *}; py=${pos#* }
+  else
+    px=""; py=""
+  fi
+
+  mname=""; mx=""; my=""; mw=""; mh=""
+  if [ -n "$px" ]; then
+    while read -r n x y wh; do
+      w=${wh%x*}; h=${wh#*x}
+      if [ "$x" -le "$px" ] && [ "$px" -lt "$((x + w))" ] \
+         && [ "$y" -le "$py" ] && [ "$py" -lt "$((y + h))" ]; then
+        mname=$n; mx=$x; my=$y; mw=$w; mh=$h; break
+      fi
+    done < <("$DIR/screen" 2>/dev/null)
+  fi
+
+  act=$("$DIR/wm" active 2>/dev/null) || act=""
+  acls=$(jq -r '.cls // ""' <<< "$act" 2>/dev/null || echo "")
+  acap=$(jq -r '.cap // ""' <<< "$act" 2>/dev/null || echo "")
+  ax=$(jq -r '.cx // ""' <<< "$act" 2>/dev/null || echo "")
+  ay=$(jq -r '.cy // ""' <<< "$act" 2>/dev/null || echo "")
+  aw=$(jq -r '.cw // ""' <<< "$act" 2>/dev/null || echo "")
+  ah=$(jq -r '.ch // ""' <<< "$act" 2>/dev/null || echo "")
+
+  wins=$("$DIR/wm" list 2>/dev/null | wc -l) || wins=0
+  eps=$(python3 - <<'EOF'
+import json, urllib.request
+hits = []
+for p in (9222, 9225, 9223, 9229):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{p}/json/version", timeout=0.2) as r:
+            v = json.loads(r.read())
+            hits.append(f"{p}:{v.get('Browser', '?').split('/')[0]}")
+    except Exception:
+        continue
+print(" ".join(hits))
+EOF
+)
+  budget=0
+  [ -f "$STATE_DIR/shots.log" ] && budget=$(wc -l < "$STATE_DIR/shots.log")
+
+  jq -cn \
+    --arg pos "$pos" --argjson px "${px:-null}" --argjson py "${py:-null}" \
+    --arg mon "$mname" --argjson mx "${mx:-null}" --argjson my "${my:-null}" \
+    --argjson mw "${mw:-null}" --argjson mh "${mh:-null}" \
+    --arg cls "$acls" --arg cap "$acap" \
+    --argjson ax "${ax:-null}" --argjson ay "${ay:-null}" \
+    --argjson aw "${aw:-null}" --argjson ah "${ah:-null}" \
+    --argjson wins "$wins" --arg eps "$eps" --argjson budget "$budget" \
+    '{pointer:{x:$px,y:$py,known:($px!=null)},
+      monitor:{name:$mon,x:$mx,y:$my,w:$mw,h:$mh},
+      window:{cls:$cls,caption:$cap,x:$ax,y:$ay,w:$aw,h:$ah},
+      windows:$wins,
+      endpoints:($eps|split(" ")|map(select(length>0))),
+      shots:$budget}'
+}
+
+if [ "$cmd" = state ]; then
+  d=$(state_data)
+  if [ "$JSON" = 1 ]; then
+    jq -cn --argjson d "$d" '{ok:true,verb:"state",data:$d}'
+  else
+    jq -r '
+      "pointer   " + (if .pointer.known then "\(.pointer.x) \(.pointer.y)" else "unknown" end),
+      "monitor   " + (if .monitor.name == "" then "unknown"
+        else "\(.monitor.name) \(.monitor.w)x\(.monitor.h)+\(.monitor.x)+\(.monitor.y)" end),
+      "window    " + (if .window.cls == "" then "none focused"
+        else "\(.window.cls)  \(.window.w)x\(.window.h)+\(.window.x)+\(.window.y)  \(.window.caption)" end),
+      "windows   \(.windows)",
+      "endpoints " + (if (.endpoints|length) == 0 then "none" else (.endpoints|join(" ")) end),
+      "shots     \(.shots)"' <<< "$d"
+  fi
+  exit 0
+fi
+
+# ---------- dispatch ----------
+
 case "$cmd" in
-  see)     bin=shot ;;
-  win)     bin=wm ;;
-  dom)     bin=cdp ;;
+  see)      bin=shot ;;
+  win)      bin=wm ;;
+  dom)      bin=cdp ;;
   move|click|type|pos) bin=mouse ;;
-  wheel)   bin=wheel ;;
-  doctor)  bin=doctor ;;
+  wheel)    bin=wheel ;;
+  doctor)   bin=doctor ;;
   selftest) bin=selftest ;;
   -h|--help|help|"") usage; exit 0 ;;
-  *) printf 'ofan: unknown verb %s\n\n' "$cmd" >&2; usage >&2; exit 2 ;;
+  *) envelope_err 1 usage "unknown verb '$cmd'" ;;
 esac
 
 # A help flag must never perform the action. `ofan click -h` once clicked.
@@ -38,7 +150,92 @@ case "${1:-}" in
   -h|--help) [ "$bin" = mouse ] && exec "$DIR/mouse" -h; exec "$DIR/$bin" -h ;;
 esac
 
+# Tools that can speak JSON on their own are asked to.
+pre=()
+if [ "$JSON" = 1 ] && [ "$cmd" = see ]; then pre+=(--json); fi
+
+out=$(mktemp) err=$(mktemp)
+trap 'rm -f "$out" "$err"' EXIT
+
+rc=0
 if [ "$bin" = mouse ]; then
-  exec "$DIR/mouse" "$cmd" "$@"
+  "$DIR/mouse" "$cmd" "${pre[@]}" "$@" >"$out" 2>"$err" || rc=$?
+else
+  "$DIR/$bin" "${pre[@]}" "$@" >"$out" 2>"$err" || rc=$?
 fi
-exec "$DIR/$bin" "$@"
+
+# ---------- normalize: the verb table is the schema ----------
+
+data=null
+case "$cmd" in
+  see)
+    data=$(jq -c '.' <"$out" 2>/dev/null) || data=$(jq -Rs '.' <"$out" 2>/dev/null) || data=null ;;
+  win)
+    case "${1:-geom}" in
+      list)
+        data=$(jq -Rs 'split("\n") | map(select(length>0) | split("\t")
+          | {cls:.[0], caption:.[1], rect:.[2], minimized:(.[3]|sub("min=";"")=="1"), desktops:.[4]})' <"$out" 2>/dev/null) || data=null ;;
+      *)
+        data=$(jq -c '.' <"$out" 2>/dev/null) || data=null ;;
+    esac ;;
+  dom)
+    case "${1:-text}" in
+      tabs)
+        data=$(jq -Rs 'split("\n") | map(select(length>0) | split("\t")
+          | {i:(.[0]|tonumber), title:.[1], url:.[2], id:.[3]})' <"$out" 2>/dev/null) || data=null ;;
+      text)
+        data=$(jq -Rs '{text:.}' <"$out" 2>/dev/null) || data=null ;;
+      *)
+        data=$(jq -c '.' <"$out" 2>/dev/null) \
+          || data=$(jq -Rs '.' <"$out" 2>/dev/null) || data=null ;;
+    esac ;;
+  pos)
+    read -r x y <<< "$(cat "$out")" || true
+    data=$(jq -cn --argjson x "${x:-null}" --argjson y "${y:-null}" '{x:$x,y:$y}') ;;
+  move)
+    x=$(jq -r '.x // null' <<< "$(cat "$out")" 2>/dev/null) || x=null
+    if [ -f "$STATE_DIR/cursor" ]; then
+      read -r vx vy <<< "$(cat "$STATE_DIR/cursor")" || true
+      data=$(jq -cn --argjson x "${vx:-null}" --argjson y "${vy:-null}" '{x:$x,y:$y}') || data=null
+    fi ;;
+  click)
+    data=$(jq -cn --arg b "${2:-left}" '{button:$b}') ;;
+  type)
+    data=$(jq -cn --argjson n "$(printf '%s' "$*" | wc -c)" '{chars:$n}') ;;
+  wheel)
+    if [ $# -ge 1 ]; then
+      data=$(jq -cn --argjson n "$1" '{notches:$n}')
+    else
+      # no count = help, not a zero-notch scroll
+      data=null
+    fi ;;
+  doctor|selftest) data=null ;;
+esac
+
+if [ "$rc" -eq 0 ]; then
+  if [ "$JSON" = 1 ]; then
+    jq -cn --arg v "$cmd" --argjson d "$data" '{ok:true,verb:$v,data:$d}'
+  else
+    cat "$out"
+  fi
+  exit 0
+fi
+
+# error envelope from the exit taxonomy
+case "$rc" in
+  2) cls=precondition ;;
+  3) cls=no_match ;;
+  4) cls=denied ;;
+  1) cls=usage ;;
+  *) cls=failed ;;
+esac
+msg=$(sed 's/\x1b\[[0-9;]*m//g' "$err" 2>/dev/null | head -2 | tr '\n' ' ' | sed 's/ *$//')
+[ -n "$msg" ] || msg=$(sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | head -2 | tr '\n' ' ' | sed 's/ *$//')
+
+if [ "$JSON" = 1 ]; then
+  jq -cn --arg v "$cmd" --arg e "$cls" --arg m "$msg" '{ok:false,verb:$v,error:$e,msg:$m}'
+else
+  cat "$out"
+  [ -s "$err" ] && cat "$err" >&2
+fi
+exit "$rc"

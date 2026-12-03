@@ -2,8 +2,8 @@
 # shot — screenshots with pixel geometry (spectacle).
 #   shot [out.png]                    full desktop
 #   shot -m [out.png]                 current monitor (origin from pointer)
-#   shot -w [out.png]                 window under cursor
-#   shot -r [out.png]                 interactive region
+#   shot -w [out.png]                 window under cursor (resolved via wm)
+#   shot --interactive [out.png]      interactive region (humans only)
 #   shot --window PATTERN [out.png]   focus + capture exact client pixels
 #   shot --active [out.png]           active window
 #   shot --crop X,Y,W,H [out.png]     crop from a full capture
@@ -21,7 +21,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -m|--monitor) mode=monitor; shift ;;
     -w) mode=under; shift ;;
-    -r) mode=interactive; shift ;;
+    -r|--interactive)
+      [ "${OFAN_HUMAN:-0}" = 1 ] || { echo "shot: interactive region needs a human hand; use --crop X,Y,W,H" >&2; exit 1; }
+      mode=interactive; shift ;;
     --window) mode=window; win="${2:?--window needs a pattern}"; shift 2 ;;
     --active) mode=active; shift ;;
     --crop) mode=crop; crop="${2:?--crop needs X,Y,W,H}"; shift 2 ;;
@@ -50,9 +52,21 @@ case "$mode" in
     IFS=, read -r cx cy cw ch <<< "$crop"
     [ -n "${cw:-}" ] || { echo "shot: --crop needs X,Y,W,H" >&2; exit 2; }
     tmp="${out%.png}-full.png"
-    spectacle -b -n -f -o "$tmp"
+    src=0
+    timeout "${SHOT_TIMEOUT:-20}" spectacle -b -n -f -o "$tmp" || src=$?
+    [ "$src" = 124 ] && { echo "shot: spectacle timed out" >&2; exit 5; }
+    [ "$src" -ne 0 ] && { echo "shot: spectacle failed (rc=$src)" >&2; exit 5; }
     magick "$tmp" -crop "${cw}x${ch}+${cx}+${cy}" +repage "$out"
     rm -f "$tmp"
+    ;;
+  under)
+    # Resolve the window under the pointer ourselves. spectacle -u can fall
+    # back to an interactive region selector, which an agent cannot drag.
+    geom=$("$DIR/wm" under) || exit 3
+    cls=$(jq -r '.cls // ""' <<< "$geom")
+    [ -n "$cls" ] || exit 3
+    "$DIR/wm" focus "$cls" >/dev/null || exit 1
+    sleep 0.2
     ;;
 esac
 
@@ -62,12 +76,15 @@ if [ "$mode" != crop ]; then
   case "$mode" in
     full) args+=(-f) ;;
     monitor) args+=(-m) ;;
-    under) args+=(-u) ;;
+    under) args+=(-a -S -e) ;;
     interactive) args+=(-r) ;;
     active) args+=(-a -S -e) ;;
     window) args+=(-a -S -e) ;;
   esac
-  spectacle "${args[@]}"
+  src=0
+  timeout "${SHOT_TIMEOUT:-20}" spectacle "${args[@]}" || src=$?
+  [ "$src" = 124 ] && { echo "shot: spectacle timed out (interactive capture?); nothing captured" >&2; exit 5; }
+  [ "$src" -ne 0 ] && { echo "shot: spectacle failed (rc=$src)" >&2; exit 5; }
 fi
 
 [ -s "$out" ] || { echo "shot: no image written" >&2; exit 1; }
@@ -76,7 +93,7 @@ read -r w h <<< "$(identify -format '%w %h' "$out")"
 origin="0,0"
 mismatch=0
 case "$mode" in
-  window|active)
+  window|active|under)
     origin=$(jq -r '"\(.cx),\(.cy)"' <<< "$geom")
     ew=$(jq -r '.cw' <<< "$geom"); eh=$(jq -r '.ch' <<< "$geom")
     [ "$w" = "$ew" ] && [ "$h" = "$eh" ] || mismatch=1

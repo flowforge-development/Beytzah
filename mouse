@@ -2,6 +2,7 @@
 # mouse — Wayland mouse/keyboard control via ydotool.
 #   mouse move X Y              absolute move (closed loop via real cursor pos)
 #   mouse click [left|right|middle]
+#   mouse click [BTN] at X Y    move + verify on target + click, atomically
 #   mouse type "text ..."
 #   mouse pos                   print real cursor position
 # Requires: ydotool + ydotoold, cursorpos, KWin (journal access).
@@ -23,7 +24,7 @@ btn() {
     left)   printf '0xC0' ;;
     right)  printf '0xC1' ;;
     middle) printf '0xC2' ;;
-    *) echo "mouse: unknown button '$1' (left|right|middle)" >&2; exit 2 ;;
+    *) echo "mouse: unknown button '$1' (left|right|middle)" >&2; exit 1 ;;
   esac
 }
 
@@ -115,18 +116,47 @@ case "${1:-}" in
     slam "$2" "$3" || rc=$?
     case "$rc" in
       0) ;;
-      1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 1 ;;
+      1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 2 ;;
       2) echo "mouse: pointer moved by something else; refusing to fight it" >&2; exit 2 ;;
-      *) exit 1 ;;
+      *) exit 5 ;;
     esac
     ;;
   click)
-    # Validate before acting: an argument like -h must never reach ydotool.
-    case "${2:-left}" in
-      left|right|middle) ;;
-      *) echo "mouse: unknown button '${2:-}' (left|right|middle)" >&2; exit 2 ;;
+    shift                       # drop 'click'
+    btnname=left
+    case "${1:-}" in
+      left|right|middle) btnname=$1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      at) ;;
+      "") ;;
+      *) echo "mouse: unknown button '${1:-}' (left|right|middle)" >&2; exit 1 ;;
     esac
-    ydotool click "$(btn "${2:-left}")"
+
+    # Atomic click: put the pointer on target and prove it is still there at
+    # press time. A move-then-click in two calls has a race window; this does
+    # not, and it refuses rather than clicking blind.
+    if [ "${1:-}" = "at" ]; then
+      [ $# -ge 3 ] || { usage; exit 1; }
+      tx=$2 ty=$3
+      rc=0; slam "$tx" "$ty" || rc=$?
+      case "$rc" in
+        0) ;;
+        1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 2 ;;
+        2) echo "mouse: pointer contested; not clicking" >&2; exit 2 ;;
+        *) echo "mouse: could not reach $tx,$ty; not clicking" >&2; exit 5 ;;
+      esac
+      # last look: a human or another process may have moved it since
+      cur=$(repos) || { echo "mouse: could not verify position; not clicking" >&2; exit 2; }
+      cx=${cur% *}; cy=${cur#* }
+      ddx=$((cx - tx)); ddy=$((cy - ty))
+      [ "$ddx" -lt 0 ] && ddx=$(( -ddx )); [ "$ddy" -lt 0 ] && ddy=$(( -ddy ))
+      if [ "$ddx" -gt "$TOL" ] || [ "$ddy" -gt "$TOL" ]; then
+        echo "mouse: pointer left target ($cx,$cy vs $tx,$ty); not clicking" >&2
+        exit 2
+      fi
+    fi
+
+    ydotool click "$(btn "$btnname")"
     ;;
   type)
     [ $# -ge 2 ] || { usage; exit 2; }
