@@ -813,3 +813,19 @@ Fix: stop deriving the evidence from a measurement that can fail silently.
 positions), draws both positions itself, and crops that. The pointer is in the
 output by construction, so no flag, race or trim quirk can remove it.
 Status: fixed (by construction)
+
+### F74 — bbox computed in the wrong coordinate space, twice offset
+diff_union computed `-trim` on the full 3600x1080 frames, then treated the
+result as monitor-local and added the monitor origin again. Konsole printing on
+DVI (x 0..1680, y 54..982) was therefore inside every HDMI bbox and then clamped
+to HDMI's width: every crop came back full-width, ~928 tall, showing mostly the
+other monitor. Measured on the identical pair: real change 398x324 monitor-local,
+reported 1920x958.
+Cause: F42/F52/F62/F68 again - a coordinate that means two things (global vs
+monitor-local) and a consumer that assumed.
+Fix: crop both frames to the attention monitor BEFORE differencing. Bbox and
+pointer positions are all monitor-local, and the origin is added exactly once,
+at the final crop.
+Verified: the same move now reports 1573x736 and the crop shows a Dolphin window
+overlapping Chrome - real z-order change, not other-monitor noise.
+Status: fixed

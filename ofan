@@ -207,8 +207,16 @@ diff_union() {
   line=$(attention) || return 1
   read -r mname mx my mw mh <<< "$line"
 
-  box=$(magick "$pre" "$post" -compose difference -composite -colorspace gray \
+  # Crop to the attention monitor FIRST. Diffing the full frames and then
+  # treating the result as monitor-local double-counted the other output:
+  # Konsole printing on DVI inflated every HDMI crop to full width.
+  local a b
+  a=$(mktemp --suffix=.png); b=$(mktemp --suffix=.png)
+  magick "$pre"  -crop "${mw}x${mh}+${mx}+${my}" +repage "$a" 2>/dev/null || true
+  magick "$post" -crop "${mw}x${mh}+${mx}+${my}" +repage "$b" 2>/dev/null || true
+  box=$(magick "$a" "$b" -compose difference -composite -colorspace gray \
         -threshold 5% -trim -format '%@' info: 2>/dev/null || true)
+  rm -f "$a" "$b"
   x0=99999; y0=99999; x1=-1; y1=-1
   if [ -n "$box" ]; then
     read -r W H X Y < <(printf '%s' "$box" | sed 's/x/ /; s/+/ /g')
