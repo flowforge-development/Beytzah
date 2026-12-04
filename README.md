@@ -75,13 +75,15 @@ origin is a lie waiting to become a misclick.
 Needs KDE Plasma 6 (KWin scripting), `ydotool`, `spectacle`, ImageMagick, `jq`,
 and python3 with `websockets` for `cdp`.
 
-**Known limit, measured:** this stack cannot position the pointer absolutely
-without a consent-gated portal. KWin's scripting cursor is read-only, uinput
-absolute devices are either accelerated or mis-mapped to one output, and the
-RemoteDesktop portal is exact but asks for consent per session (a bare binary
-has no app_id, so KDE cannot remember it). Motion is therefore **relative and
-closed-loop**, which lands within 2 px, and every press is gated by an
-observation of the press point. Details: `fog.md` Tier 1 verdict.
+**No portal, no consent prompts.** Absolute positioning is a uinput ABS jump
+(`absput`) treated as a *coarse hint*, with the closed loop producing the exact
+landing (`mouse at`). The compositor accelerates absolute jumps and shifts its
+space per output; the loop absorbs both, so neither needs reverse-engineering.
+The RemoteDesktop portal is exact but asks per session and will not remember a
+bare binary, so nothing in the agent path uses it.
+
+Every press is gated by an observation of the press point (I0). Details:
+`fog.md`.
 
 ### The protocol
 

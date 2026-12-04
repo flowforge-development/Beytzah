@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # mouse — Wayland mouse/keyboard control via ydotool.
-#   mouse move X Y              absolute move (closed loop via real cursor pos)
+#   mouse move X Y              relative move, closed loop (always works)
+#   mouse at X Y                absolute coarse jump + closed-loop landing
 #   mouse click [left|right|middle]
 #   mouse click [BTN] at X Y [--confirm CMD]  press only if CMD says the point is right
 #   mouse down|up [BTN]         press/hold or release only
@@ -147,6 +148,28 @@ slam() { # target_x target_y
 }
 
 case "${1:-}" in
+  at)
+    # One absolute jump gets near; the closed loop produces the truth. The
+    # compositor accelerates the jump and offsets its absolute space per output,
+    # so the jump is a hint. Absput failing is not fatal: relative still lands.
+    [ $# -eq 3 ] || { usage; exit 1; }
+    tx=$2 ty=$3
+    ask=$("$DIR/absmap" ask "$tx" 2>/dev/null || printf '%s' "$tx")
+    [ -x "$DIR/absput" ] && "$DIR/absput" "$ask" "$ty" >/dev/null 2>&1 || true
+    sleep 0.04
+    rc=0; slam "$tx" "$ty" || rc=$?
+    case "$rc" in
+      0) ;;
+      1) echo "mouse: could not read cursor position (cursorpos)" >&2; exit 2 ;;
+      2) echo "mouse: pointer moved by something else; refusing to fight it" >&2; exit 2 ;;
+      *) exit 5 ;;
+    esac
+    read -r x y < "$STATE"
+    ok at "$(jq -cn --argjson x "$x" --argjson y "$y" --argjson ask "$ask" \
+      '{x:$x,y:$y,ask:$ask}')"
+    [ "$json" = 1 ] && exit 0 || printf '%s %s\n' "$x" "$y"
+    ;;
+
   move)
     [ $# -eq 3 ] || { usage; exit 1; }
     rc=0
@@ -159,7 +182,7 @@ case "${1:-}" in
     esac
     read -r x y < "$STATE"
     ok move "$(jq -cn --argjson x "$x" --argjson y "$y" '{x:$x,y:$y}')"
-    [ "$json" = 1 ] || printf '%s %s\n' "$x" "$y"
+    [ "$json" = 1 ] && exit 0 || printf '%s %s\n' "$x" "$y"
     ;;
 
   click)
@@ -292,7 +315,7 @@ case "${1:-}" in
     cur=$(repos) || { echo "unknown" >&2; exit 2; }
     x=${cur% *}; y=${cur#* }
     ok pos "$(jq -cn --argjson x "$x" --argjson y "$y" '{x:$x,y:$y}')"
-    [ "$json" = 1 ] || printf '%s %s\n' "$x" "$y"
+    [ "$json" = 1 ] && exit 0 || printf '%s %s\n' "$x" "$y"
     ;;
 
   -h|--help|help|"") usage; exit 0 ;;

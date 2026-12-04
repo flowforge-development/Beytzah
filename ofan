@@ -4,7 +4,8 @@
 #   ofan see    ...            screenshot with real pixel geometry   (shot)
 #   ofan win    list|geom|under|active|focus ...   windows            (wm)
 #   ofan dom    tabs|text|box|eval|click|fill|key|focus|scroll|shot|nav  (cdp)
-#   ofan move X Y              put the pointer at a global point      (mouse)
+#   ofan at     X Y            absolute hint + closed-loop exact landing (mouse)
+#   ofan move X Y              relative closed-loop move                (mouse)
 #   ofan click [BTN] [at X Y]  click, atomically, if asked            (mouse)
 #   ofan press SEL [--port P]  aim at a DOM element, confirm it is under the
 #                              pointer, then press. Refuses on mismatch.
@@ -225,7 +226,7 @@ case "$cmd" in
   see)      bin=shot ;;
   win)      bin=wm ;;
   dom)      bin=cdp ;;
-  move|click|type|pos|down|up|drag|key) bin=mouse ;;
+  move|at|click|type|pos|down|up|drag|key) bin=mouse ;;
   wheel)    bin=wheel ;;
   doctor)   bin=doctor ;;
   selftest) bin=selftest ;;

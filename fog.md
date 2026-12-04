@@ -111,6 +111,33 @@ what actually raised output quality — a miss becomes a named refusal instead o
 a theory. Revisit only if a task needs pixel-exact placement where the gate
 cannot reach (native apps with no DOM and no window capture).
 
+## Resolved: the prompt is deleted, not negotiated  · lit, built
+
+The portal asks per session and will not issue a restore token to a bare binary
+(empty app_id). Two ways out of that: fight the broker (seed KDE's permission
+store / forge an app_id) or stop using the broker. Fighting it is coupling to
+one KDE version's internals for a capability we do not need.
+
+**Absolute positioning without the portal:**
+
+    absput X Y     one uinput ABS jump          (coarse hint, 150ms pickup)
+    mouse at X Y   absput, then closed-loop slam (exact, ~500ms)
+
+The compositor accelerates the jump and shifts its absolute space per output.
+That no longer matters: the jump only has to land *near*, and the closed loop
+produces the truth. Measured sweep, no portal, no prompt:
+
+    at 200,500   -> 200,500      at 1800,500  -> 1800,500
+    at 3500,1000 -> 3499,1000    at 3599,1079 -> 3599,1079
+
+Why this beats reverse-engineering the acceleration curve: the curve buys one
+iteration, and it is version-dependent. The loop is exact for any curve. Why it
+beats token harvesting: no app_id, no permission store, no broker. **Nothing in
+the agent path speaks the portal at all**, so the prompt cannot appear.
+
+Cost: ~500ms per absolute move (0.5s of which is device pickup). The relative
+`move` remains for when that matters.
+
 ## Tier 1 — replace the plant (the one-swoop)
 
 **Probed on this machine, just now:**

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# absmap — the translation layer between layout coords and the compositor's
+# absolute ask space. Optional by design: `mouse at` closes the loop anyway, so
+# this only saves an iteration. Never the source of truth.
+#
+#   absmap ask X        layout X -> ask X (prints one number)
+#   absmap calibrate    measure the per-output shift, store it
+#   absmap show         print the stored map
+#
+# Measured on this machine (2026-12-04): past the left output's width the
+# compositor shifts x by +100, and the far right caps ~100px short. The closed
+# loop absorbs both; the map just gets closer on the first jump.
+set -euo pipefail
+
+DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
+MAP="$STATE_DIR/abs.map"
+ASK_MAX=3599
+
+usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
+
+read -r RIGHT_ORIGIN GAP 2>/dev/null < "$MAP" || true
+RIGHT_ORIGIN="${RIGHT_ORIGIN:-1680}"
+GAP="${GAP:-100}"
+
+case "${1:-}" in
+  ask)
+    [ $# -eq 2 ] || { usage; exit 1; }
+    x=$2
+    if [ "$x" -ge "$RIGHT_ORIGIN" ]; then
+      ask=$((x + GAP)); [ "$ask" -gt "$ASK_MAX" ] && ask=$ASK_MAX
+    else
+      ask=$x
+    fi
+    printf '%s\n' "$ask"
+    ;;
+  calibrate)
+    # Measure the shift: aim at a point well inside the right output and see
+    # where it lands. The loop does the rest; this is an optimization.
+    "$DIR/mouse" at 2000 500 >/dev/null 2>&1 || { echo "absmap: probe failed" >&2; exit 5; }
+    actual=$("$DIR/cursorpos" 2>/dev/null | awk '{print $1}')
+    [ -n "$actual" ] || { echo "absmap: no cursorpos" >&2; exit 2; }
+    GAP=$(( RIGHT_ORIGIN + GAP - actual ))
+    [ "$GAP" -ge 0 ] && [ "$GAP" -le 400 ] || GAP=100
+    mkdir -p "$STATE_DIR"
+    printf '%s %s\n' "$RIGHT_ORIGIN" "$GAP" > "$MAP"
+    echo "absmap: right_origin=$RIGHT_ORIGIN gap=$GAP"
+    ;;
+  show)
+    echo "right_origin=$RIGHT_ORIGIN gap=$GAP ask_max=$ASK_MAX"
+    ;;
+  -h|--help|help|"") usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
