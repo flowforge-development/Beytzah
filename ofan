@@ -1,44 +1,24 @@
 #!/usr/bin/env bash
 # ofan — Ophanim: the desktop body. Structured interfaces first, pixels last.
 #
-#   ofan state                       pointer, monitor, focused window, endpoints, budget
-#   ofan target [PAT]                list handles: win:UUID, dom:PORT
-#   ofan tap HANDLE                  aim, observe, press, observe -> changed
-#   ofan see   [-m|-w|--active|--window PAT|--crop X,Y,W,H] [--cursor] [out.png]
-#   ofan win   list|geom|under|active|focus PAT     [--id UUID]
-#   ofan dom   [--port P] tabs|text|box SEL|hit X Y --expect SEL|click SEL|key CHORD|
-#                  focus|scroll N|shot|nav URL
-#   ofan move  X Y                   relative closed loop
-#   ofan at    X Y                   absolute hint + closed-loop landing
-#   ofan click [BTN] [at X Y] [--confirm CMD]
-#   ofan down|up [BTN]               hold or release only
-#   ofan drag  X1 Y1 X2 Y2           press, move, release
-#   ofan key   CHORD...              OS-level: ctrl+c, ctrl+shift+t, Return
-#   ofan type  TEXT                  keyboard text
-#   ofan pos | wheel N | doctor | selftest | forget [KEEP]
+#   state | pos | target [PAT]
+#   see   [-m|-w|--active|--window PAT|--crop X,Y,W,H] [--cursor] [out.png]
+#   win   list|geom|under|active|focus PAT [--id UUID]
+#   dom   [--port P] tabs|text|box SEL|hit X Y --expect SEL|click SEL|fill SEL T|key CHORD|focus|scroll N|shot|nav URL
+#   tap   HANDLE            win:PAT / win:{uuid} / dom:PORT#SEL
+#   click [BTN] [at X Y] [--confirm CMD]
+#   at X Y | move X Y | down|up [BTN] | drag X1 Y1 X2 Y2 | type TEXT | wheel N
+#   forget [KEEP] | doctor | selftest
 #
-# Handles: win:PATTERN or win:{uuid}; dom:PORT#SEL (dom:PORT##btn when SEL starts
-# with '#'). Coordinates are global layout pixels, origin top-left. Window boxes
-# are client geometry, no shadow. wm under = topmost window, not newest.
-#
-# Two outputs, and their rules differ. Measured on this machine:
-#   DVI-D-1  0,30  1680x1050     HDMI-A-1  1680,0  1920x1080
-# DVI starts 30px down; HDMI starts at y=0. Absolute input is capped ~100px
-# short of the right edge and has a 100px dead gap at x=1680 (absmap compensates;
-# the closed loop lands anyway). Attention = the monitor the pointer is on.
-#
-# Every action is: screenshot -> controller event -> screenshot. The harness
-# takes both frames itself and returns ONLY a crop of what changed inside the
-# attention monitor, padded 30px. Whole screen changed -> whole monitor shows.
-# A ticking clock will produce a small crop; read it before believing it was you.
-# Frames ring at 400; `ofan forget [KEEP]` deletes history (default: all).
-# No changed field: the image is the evidence. No portal, no consent prompts.
-#
-# Tab can walk focus out of a page into browser chrome: use `dom key` for pages.
-# Keys are for text only; chords are refused. Shots are budgeted per session
-# (OFAN_SHOT_CAP default 200; --more overrides). Failures name what is there.
-# --json: {ok,verb,data} | {ok:false,verb,error,msg}
-# Exit: 0 ok 1 usage 2 precondition 3 no_match 4 denied 5 failed
+# Every action: screenshot -> event -> screenshot, in the monitor under the
+# pointer. Returns only:
+#   {"ok":true,"verb":"move","data":{"monitor":{"name","w","h"},"pointer":{"x","y"},
+#    "box":"WxH+X+Y","diff":"path.png"}}
+# Frames include the pointer, so a move shows as a crop where the mouse went.
+# Your own shell output changes the screen too; read the crop, do not assume.
+# Two outputs differ: DVI-D-1 0,30 1680x1050; HDMI-A-1 1680,0 1920x1080.
+# Coordinates are global; attention = pointer's monitor. No chords, no portal.
+# Exit: 0 ok 1 usage 2 precondition 3 no_match 4 denied 5 failed. Details: AGENTS.md
 #
 set -euo pipefail
 
@@ -146,19 +126,26 @@ EOF
   fi
   remaining=$(( shot_cap - budget ))
 
+  mons=$("$DIR/screen" 2>/dev/null | jq -R -s '
+    split("\n") | map(select(length > 0) | split(" ")
+      | {name:.[0], x:(.[1]|tonumber), y:(.[2]|tonumber),
+         w:(.[3]|split("x")[0]|tonumber), h:(.[3]|split("x")[1]|tonumber)})' 2>/dev/null || echo '[]')
+
   jq -cn \
+    --argjson mons "${mons:-[]}" \
     --arg pos "$pos" --argjson px "${px:-null}" --argjson py "${py:-null}" \
     --arg mon "$mname" --argjson mx "${mx:-null}" --argjson my "${my:-null}" \
     --argjson mw "${mw:-null}" --argjson mh "${mh:-null}" \
     --arg cls "$acls" --arg caption "$acap" \
     --argjson ax "${ax:-null}" --argjson ay "${ay:-null}" \
     --argjson aw "${aw:-null}" --argjson ah "${ah:-null}" \
-    --argjson wins "$wins" --arg eps "$eps" --argjson budget "$budget" \
+    --argjson wins "$wins" --arg eps "$eps" --argjson mons "$mons" --argjson budget "$budget" \
     --argjson cap "$shot_cap" --argjson remaining "$remaining" \
     '{pointer:{x:$px,y:$py,known:($px!=null)},
       monitor:{name:$mon,x:$mx,y:$my,w:$mw,h:$mh},
       window:{cls:$cls,caption:$caption,x:$ax,y:$ay,w:$aw,h:$ah},
       windows:$wins,
+      monitors:$mons,
       endpoints:($eps|split(" ")|map(select(length>0))),
       shots:$budget, cap:$cap, remaining:$remaining}'
 }
@@ -247,7 +234,9 @@ diff_crop() {
 snap() { # tag -> prints path
   mkdir -p "$SHOTS"
   local out="$SHOTS/$(date +%Y%m%d-%H%M%S-%3N)-$1.png"
-  timeout "${SHOT_TIMEOUT:-20}" spectacle -b -n -f -o "$out" >/dev/null 2>&1 || return 1
+  # -p includes the pointer: without it a move that changes nothing else
+  # produces no diff, and the mouse move is invisible.
+  timeout "${SHOT_TIMEOUT:-20}" spectacle -b -n -f -p -o "$out" >/dev/null 2>&1 || return 1
   [ -s "$out" ] || return 1
   # ring: keep the newest KEEP frames
   ls -1t "$SHOTS"/*.png 2>/dev/null | tail -n +"$(( KEEP + 1 ))" | xargs -r rm -f
@@ -256,16 +245,23 @@ snap() { # tag -> prints path
 
 # annotate VERB JSON -> JSON with {monitor,box,diff} merged into data.
 # Called by the wrapper and by tap, so no action can skip its evidence.
-annotate() { # verb json
-  [ -n "${pre_img:-}" ] || { printf '%s\n' "$2"; return 0; }
-  local post diff_json
-  post=$(snap post 2>/dev/null || true)
-  diff_json=null
-  if [ -s "$post" ] && [ -s "$pre_img" ]; then
-    diff_json=$(diff_crop "$pre_img" "$post" 2>/dev/null) || diff_json=null
+annotate() { # verb json  (json is ignored for actions; the evidence replaces it)
+  local line mn mx my mw mh ptr px py post diff_json
+  line=$(attention) || { printf '%s\n' "$2"; return 0; }
+  read -r mn mx my mw mh <<< "$line"
+  ptr=$("$DIR/mouse" pos 2>/dev/null || true)
+  px=${ptr% *}; py=${ptr#* }
+  post=""; diff_json=null
+  if [ -n "${pre_img:-}" ]; then
+    post=$(snap post 2>/dev/null || true)
+    [ -s "$post" ] && diff_json=$(diff_crop "$pre_img" "$post" 2>/dev/null) || diff_json=null
   fi
-  printf '%s' "$2" | jq -c --argjson d "$diff_json" \
-    '.data = ((.data // {}) + {monitor:$d.monitor, box:$d.box, diff:$d.diff})'
+  jq -cn --arg v "$1" --arg mn "$mn" --argjson mw "$mw" --argjson mh "$mh" \
+         --argjson px "${px:-null}" --argjson py "${py:-null}" --argjson d "$diff_json" \
+    '{ok:true,verb:$v,data:{
+       monitor:{name:$mn,w:$mw,h:$mh},
+       pointer:{x:$px,y:$py},
+       box:$d.box, diff:$d.diff}}'
 }
 
 # ---------- target / tap: one namespace, observe -> act -> observe ----------
