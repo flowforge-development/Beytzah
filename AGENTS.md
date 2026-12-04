@@ -41,16 +41,24 @@ use, not preferences. Read before acting.
 
 ## Enforced by the harness, not memory
 
-These two are not conventions I am trusted to follow; the tools refuse otherwise.
+The loop is three things and nothing else:
 
-- **No action without a fresh look.** Every mutating verb runs `look_require`
-  first: no look -> exit 2 `stale_look`; look older than 45s -> exit 2; mean
-  diff above 0.03 -> exit 2 "screen changed since your last look". After the
-  action the harness captures the result, reports `changed:true|false`, and
-  stores it as the new look. So the loop is forced: see, act, see.
+```
+screenshot -> controller event -> screenshot
+```
+
+- **Every action captures before and after, for you.** `ofan click/move/at/
+  type/key/down/up/drag/wheel/tap` take a full-screen capture before acting and
+  another after, and return both paths as `data.pre` and `data.post`. If the
+  pre-capture fails, the action does not happen. You cannot act blind, and you
+  do not have to remember to look.
+- **Read the image.** There is no `changed` and no `ok:true` substitution for
+  looking. The post frame is the evidence. Frames live in
+  `~/.local/state/beytzah/screen/`, newest 400 kept, older deleted.
+- **The mouse snaps.** One absolute jump, at most one read and one correction.
+  No step loop, no gain learner, no visible stepping.
 - **No chords.** `ofan key` refuses ctrl/alt/super/meta with exit 1. Text is
-  `type`. Navigation is `click`. `OFAN_ALLOW_CHORDS=1` exists for a human and
-  should not be set by an agent.
+  `type`; navigation is `click`. `OFAN_ALLOW_CHORDS=1` is for a human.
 
 ## Verify, then press
 

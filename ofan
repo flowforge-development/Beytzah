@@ -167,45 +167,22 @@ if [ "$cmd" = state ]; then
   exit 0
 fi
 
-# ---------- look gate: no action without a fresh observation of the screen ----
-# Baked in, not requested: the harness captures the whole screen before and
-# after every mutating verb. If the screen changed since the agent last looked,
-# the action is refused as stale. Cost is accepted; working is the priority.
-LOOK="$STATE_DIR/look.png"; LOOKTS="$STATE_DIR/look.ts"
-LOOK_TTL="${OFAN_LOOK_TTL:-45}"      # seconds
-LOOK_DIFF="${OFAN_LOOK_DIFF:-0.03}"  # mean abs diff allowed vs the look
+# ---------- screenshots: forced, every action, before and after ----------
+# The loop is: screenshot -> controller event -> screenshot. No diffing, no
+# hashes, no age checks, no changed field. The image is the evidence and the
+# agent reads it. Keeping ~400 frames is enough to look back; older ones are
+# deleted so this cannot fill the disk.
+SHOTS="$STATE_DIR/screen"
+KEEP="${OFAN_KEEP_SHOTS:-400}"
 
-fp_grab() { # out.gray.png
-  local raw; raw=$(mktemp --suffix=.png)
-  timeout "${SHOT_TIMEOUT:-20}" spectacle -b -n -f -o "$raw" >/dev/null 2>&1 || { rm -f "$raw"; return 1; }
-  magick "$raw" -resize 480x -colorspace gray "$1" 2>/dev/null || { rm -f "$raw"; return 1; }
-  rm -f "$raw"
-}
-
-fp_diff() { # a.png b.png -> prints mean 0..1
-  magick "$1" "$2" -compose difference -composite -format '%[fx:mean]' info: 2>/dev/null || echo 1
-}
-
-look_store() {
-  local tmp; tmp=$(mktemp --suffix=.png)
-  if fp_grab "$tmp"; then
-    mkdir -p "$STATE_DIR"; cp "$tmp" "$LOOK"; date +%s%3N > "$LOOKTS"
-  fi
-  rm -f "$tmp"
-}
-
-# 0 ok · 2 no look · 3 look stale (time) · 4 capture failed · 5 screen changed
-look_require() {
-  [ -f "$LOOK" ] && [ -f "$LOOKTS" ] || return 2
-  local now ts age tmp d
-  now=$(date +%s%3N); ts=$(cat "$LOOKTS" 2>/dev/null || echo 0)
-  age=$(( now - ts )); [ "$age" -le $(( LOOK_TTL * 1000 )) ] || return 3
-  tmp=$(mktemp --suffix=.png)
-  fp_grab "$tmp" || { rm -f "$tmp"; return 4; }
-  d=$(fp_diff "$LOOK" "$tmp")
-  rm -f "$tmp"
-  awk -v d="$d" -v t="$LOOK_DIFF" 'BEGIN{exit !(d<=t)}' || return 5
-  return 0
+snap() { # tag -> prints path
+  mkdir -p "$SHOTS"
+  local out="$SHOTS/$(date +%Y%m%d-%H%M%S-%3N)-$1.png"
+  timeout "${SHOT_TIMEOUT:-20}" spectacle -b -n -f -o "$out" >/dev/null 2>&1 || return 1
+  [ -s "$out" ] || return 1
+  # ring: keep the newest KEEP frames
+  ls -1t "$SHOTS"/*.png 2>/dev/null | tail -n +"$(( KEEP + 1 ))" | xargs -r rm -f
+  printf '%s\n' "$out"
 }
 
 # ---------- target / tap: one namespace, observe -> act -> observe ----------
@@ -364,15 +341,11 @@ case "$cmd" in
   dom) case "${1:-}" in click|fill|key|focus|scroll|nav) mutating=1 ;; esac ;;
 esac
 
+pre_img="" post_img=""
 if [ "$mutating" = 1 ]; then
-  lrc=0; look_require || lrc=$?
-  case "$lrc" in
-    0) mkdir -p "$STATE_DIR"; cp "$LOOK" "$STATE_DIR/pre.png" 2>/dev/null || true ;;
-    2) envelope_err 2 stale_look "no look recorded; run: ofan see" ;;
-    3) envelope_err 2 stale_look "last look is older than ${LOOK_TTL}s; run: ofan see" ;;
-    4) envelope_err 5 failed "look capture failed" ;;
-    5) envelope_err 2 stale_look "screen changed since your last look; run: ofan see" ;;
-  esac
+  # A screenshot is not optional. If it cannot be taken, the action does not
+  # happen: the agent would be acting blind.
+  pre_img=$(snap pre) || envelope_err 5 failed "pre-action screenshot failed; not acting"
 fi
 
 # A help flag must never perform the action. `ofan click -h` once clicked.
@@ -394,27 +367,16 @@ else
   "$DIR/$bin" "${pre[@]}" "$@" >"$out" 2>"$err" || rc=$?
 fi
 
-# ---------- observe the result, refresh the look ----------
-changed=null
-if [ "$rc" -eq 0 ] && [ "$mutating" = 1 ]; then
-  post=$(mktemp --suffix=.png); pre="$STATE_DIR/pre.png"
-  if fp_grab "$post" && [ -f "$pre" ]; then
-    d=$(fp_diff "$pre" "$post")
-    changed=$(awk -v d="$d" 'BEGIN{print (d > 0.001) ? "true" : "false"}')
-  fi
-  if [ -s "$post" ]; then mkdir -p "$STATE_DIR"; cp "$post" "$LOOK"; date +%s%3N > "$LOOKTS"; fi
-  rm -f "$post"
-fi
-
-# a look is what makes the next action legal
-if [ "$rc" -eq 0 ] && [ "$cmd" = see ]; then look_store; fi
+# after the action: the result, as an image. Taken even on failure, because a
+# failed action still needs to show what is on screen.
+[ "$mutating" = 1 ] && post_img=$(snap post) || true
 
 # ---------- normalize: tools that speak the envelope pass through ----------
 
 if [ "$rc" -eq 0 ]; then
   if [ "$JSON" = 1 ]; then
-    envelope "$cmd" "$out" | jq -c --argjson ch "$changed" --argjson m "$mutating" \
-      'if $m == 1 then (.data = ((.data // {}) + {changed:$ch, look_refreshed:true})) else . end'
+    envelope "$cmd" "$out" | jq -c --arg pre "$pre_img" --arg post "$post_img" --argjson m "$mutating" \
+      'if $m == 1 then (.data = ((.data // {}) + {pre:$pre, post:$post})) else . end'
     exit 0
   fi
   cat "$out"

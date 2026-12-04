@@ -687,3 +687,36 @@ itself. Verified:
   see, then click           -> {"ok":true,...,"changed":true,"look_refreshed":true}
   chord                     -> {"error":"usage","msg":"...chords are disabled..."} rc=1
 Status: fixed (enforced)
+
+### F62 — `pre` already meant "the flag array"
+Assigned the pre-action screenshot path to `pre`, which was already the array
+holding `--json` for the tool call. The JSON annotation then reported
+`"pre":"--json"` and the screenshot path was lost. Same class as F42 (cap vs
+caption) and F52 (raw vs wrapped): a name that meant two things.
+Fix: `pre_img` / `post_img`.
+Status: fixed
+
+### F63 — `slam` compared a variable to itself
+The "pinned" check was `[ "$cx" = "${cur% *}" ]` after `cx=${cur% *}` - always
+true. So any residual error >16px returned "contested" and refused a legitimate
+click, even when the pointer had moved perfectly.
+Fix: keep the previous position and compare against that; pinned now means the
+correction produced no movement at all.
+Status: fixed
+
+### F64 — Cost is now ~2.9s and two captures per action
+Measured: `ofan click at X Y` takes 2.9s wall, most of it two full screenshots
+plus the 150ms uinput device setup in `absput`. The step loop is gone - the
+pointer now jumps once - but the loop is expensive by construction.
+Fix: none wanted yet ("optimize after it works"). If it matters later: reuse
+the previous post frame as the next pre frame when nothing has been sent since,
+and keep one abs device alive instead of creating it per jump.
+Status: accepted by design
+
+### F65 — `type` still has no target precondition, now visible
+Clicking the message pane and typing `z` still returns ok:true with the composer
+empty. What changed: the post screenshot now shows it. The failure is no longer
+silent, but it is still a failure.
+Fix: click the field, look at the pre/post frames, then type. Or `ofan dom type
+--in SEL` for pages. Not fixed.
+Status: open

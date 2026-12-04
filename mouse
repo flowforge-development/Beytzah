@@ -87,61 +87,50 @@ abs() { [ "$1" -lt 0 ] && printf '%s' "$(( -$1 ))" || printf '%s' "$1"; }
 
 sign() { [ "$1" -ge 0 ] && printf '1' || printf '%s' "-1"; }
 
-# Closed-loop absolute move.
-# Damped proportional control: each step asks for 40% of the remaining error,
-# with the cap shrinking as the error shrinks. Pointer acceleration here is
-# direction-dependent (measured ~1.85x leftward, ~1.0-2.0x rightward), so a
-# learned scalar gain oscillates; 0.4 * 2.0 = 0.8x effective is always < 1 and
-# converges monotonically. A step that produces no movement at all means we are
-# pinned (screen edge, ignored input) -- two in a row and we refuse.
-#
-# exit 0 ok, 1 no position, 2 contested/stuck, 3 failed to converge
-slam() { # target_x target_y
-  local tx=$1 ty=$2 cur cx cy nx ny errx erry stepx stepy ax ay cap stuck=0 i
+# Snap to a point. One absolute jump, then at most one read and one correction:
+# mouse pos, controller events. No step loop, no gain learner, no long sleeps.
+# Exit: 0 ok · 1 no position · 2 contested · 3 failed to converge
+slam() { # tx ty
+  local tx=$1 ty=$2 cur cx cy errx erry ask
 
   cur=$(repos); [ -n "$cur" ] || return 1
   cx=${cur% *}; cy=${cur#* }
+  [ "$cx" = "$tx" ] && [ "$cy" = "$ty" ] && return 0
 
-  for ((i = 0; i < 20; i++)); do
-    errx=$((tx - cx)); erry=$((ty - cy))
-    if [ "$(abs "$errx")" -le "$TOL" ] && [ "$(abs "$erry")" -le "$TOL" ]; then
-      mkdir -p "$STATE_DIR"
-      printf '%s %s\n' "$cx" "$cy" > "$STATE"
-      return 0
-    fi
-
-    cap=$(( ($(abs "$errx") > $(abs "$erry") ? $(abs "$errx") : $(abs "$erry")) / 2 ))
-    [ "$cap" -gt "$MAXSTEP" ] && cap=$MAXSTEP
-    [ "$cap" -lt 8 ] && cap=8
-
-    stepx=$((errx * 4 / 10)); stepy=$((erry * 4 / 10))
-    [ "$stepx" -gt "$cap" ] && stepx=$cap
-    [ "$stepx" -lt "$(( -cap ))" ] && stepx=$(( -cap ))
-    [ "$stepy" -gt "$cap" ] && stepy=$cap
-    [ "$stepy" -lt "$(( -cap ))" ] && stepy=$(( -cap ))
-    # never let integer division round a needed 1px nudge to zero
-    if [ "$stepx" -eq 0 ] && [ "$errx" -ne 0 ]; then stepx=$(sign "$errx"); fi
-    if [ "$stepy" -eq 0 ] && [ "$erry" -ne 0 ]; then stepy=$(sign "$erry"); fi
-
-    ydotool mousemove -x "$stepx" -y "$stepy"
-    sleep 0.04
-
+  if [ -x "$DIR/absput" ]; then
+    ask=$("$DIR/absmap" ask "$tx" 2>/dev/null || printf '%s' "$tx")
+    "$DIR/absput" "$ask" "$ty" >/dev/null 2>&1 || true
+    sleep 0.03
     cur=$(repos); [ -n "$cur" ] || return 1
-    nx=${cur% *}; ny=${cur#* }
-    ax=$((nx - cx)); ay=$((ny - cy))
-    cx=$nx; cy=$ny
-
-    if [ "$ax" -eq 0 ] && [ "$ay" -eq 0 ] && [ "$(abs "$stepx")" -ge 8 ]; then
-      stuck=$((stuck + 1)); [ "$stuck" -ge 2 ] && return 2
-    else
-      stuck=0
+    cx=${cur% *}; cy=${cur#* }
+    if [ "$(abs "$((tx - cx))")" -gt "$TOL" ] || [ "$(abs "$((ty - cy))")" -gt "$TOL" ]; then
+      "$DIR/absput" "$ask" "$ty" >/dev/null 2>&1 || true
+      sleep 0.03
+      cur=$(repos); [ -n "$cur" ] || return 1
+      cx=${cur% *}; cy=${cur#* }
     fi
-  done
+  fi
+
+  errx=$((tx - cx)); erry=$((ty - cy))
+  local before_corr="$cur"
+  if [ "$(abs "$errx")" -gt "$TOL" ] || [ "$(abs "$erry")" -gt "$TOL" ]; then
+    ydotool mousemove -x "$errx" -y "$erry" >/dev/null 2>&1 || true
+    sleep 0.03
+    cur=$(repos); [ -n "$cur" ] || return 1
+    cx=${cur% *}; cy=${cur#* }
+  fi
 
   mkdir -p "$STATE_DIR"
   printf '%s %s\n' "$cx" "$cy" > "$STATE"
   errx=$((tx - cx)); erry=$((ty - cy))
-  [ "$(abs "$errx")" -le "$TOL" ] && [ "$(abs "$erry")" -le "$TOL" ] && return 0
+  if [ "$(abs "$errx")" -le "$TOL" ] && [ "$(abs "$erry")" -le "$TOL" ]; then
+    return 0
+  fi
+  # no movement in response to the correction: pinned, not imprecise
+  if [ "$cur" = "$before_corr" ] && [ "$(abs "$errx")" -gt 16 ]; then
+    printf 'mouse: pinned at %s,%s (target %s,%s)\n' "$cx" "$cy" "$tx" "$ty" >&2
+    return 2
+  fi
   printf 'mouse: stopped at %s,%s (target %s,%s, err %s,%s)\n' \
     "$cx" "$cy" "$tx" "$ty" "$errx" "$erry" >&2
   return 3
