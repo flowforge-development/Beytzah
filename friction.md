@@ -776,3 +776,40 @@ changed field, and the pre-capture's own shape. Help 34 -> 21 lines. AGENTS.md
 rewritten from overlapping sections to the loop, payload and rules; detail moved
 to friction.md, which is read on failure, not before.
 Status: fixed
+
+### F70 — spectacle -p drops the pointer under load
+Frames sometimes contain the cursor, sometimes not: a pre had it, the matching
+post did not, so the move was invisible even with -p. Race with the compositor,
+not a flag error.
+Fix: the harness draws the pointer itself - hollow magenta ring at the previous
+position, filled at the destination - onto the returned crop. Evidence no longer
+depends on what the compositor captured.
+Status: fixed (constructed)
+
+### F71 — The union is tall because the clock is at the top
+Union of changed pixels + both pointer positions gives 1920x958 for a move at
+y=460: the clock at y=0 and the cursor at y=460 span the gap. Accepted by
+decision - everything that changed shows. A fixed window was rejected because
+it hides the change; this crop hides nothing.
+Status: accepted by design
+
+### F72 — `ls -1t | head -1` picked a different pair, again
+Debugging the diff, I re-derived pre/post with `ls -1t` four times and compared
+a pre from one command against a post from another. Each time the bbox "did not
+include the cursor" - because I was not testing the harness. The payload no
+longer carries pre/post (deleted for context), so they cannot be re-picked
+reliably at all.
+Fix: when a pair matters, capture the directory listing before and after the
+call, or keep a debug-only latest-pre/latest-post symlink. Do not `ls -1t`.
+Status: open
+
+### F73 — Measured evidence lied; constructed evidence did not
+For two hours the bbox said "the cursor did not move" while the crops showed it
+did. Draw-in-place returned 0 and did nothing; trim on marked frames returned
+23x23 at the origin; histograms said no magenta while the image had it. Every
+one of these was a tool reporting success it had not verified.
+Fix: stop deriving the evidence from a measurement that can fail silently.
+`diff_union` constructs the box from (changed pixels) UNION (both known pointer
+positions), draws both positions itself, and crops that. The pointer is in the
+output by construction, so no flag, race or trim quirk can remove it.
+Status: fixed (by construction)
