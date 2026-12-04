@@ -720,3 +720,35 @@ silent, but it is still a failure.
 Fix: click the field, look at the pre/post frames, then type. Or `ofan dom type
 --in SEL` for pages. Not fixed.
 Status: open
+
+### F66 — Whole-monitor diffs are normal (focus and z-order)
+`tap dom` reported a 1285x1017 crop and `tap win` a 1724x1080 crop - nearly the
+whole monitor - because clicking raised and focused a window, which changes
+z-order across most of the screen. Small crops appear only for local change
+(typing in the composer: 431x259, hovering a button: 269x272).
+Cause: reading the diff size as "how much changed" instead of "where the pixels
+differ". A raised window really is most of the frame.
+Fix: read the crop. If it is the whole monitor, the action changed focus or
+z-order, not necessarily content. If a 41px crop appears after a no-op, that is
+the clock ticking (observed).
+Status: documented
+
+### F67 — Typed into Gemini without a gate (bare coordinate, my own rule)
+Clicked 3076,506 with no `--confirm` and typed "diff test". Chrome was raised
+from the prior click, so the keystrokes went into Gemini's panel, not the
+Discord composer. The diff crop (733x790 of Gemini) is what proved it.
+Cause: a bare coordinate asserts "the thing I want is here" without checking.
+That is exactly what `--confirm` exists for and I skipped it.
+Fix: every click gets `--confirm` or a handle (`tap`). No exceptions, including
+"quick" ones.
+Status: open (rule restated; the tool cannot force a confirm on a raw point)
+
+### F68 — String-replace patching failed three times before line surgery
+Three python `replace` edits aborted on assertions (whitespace, an escaped
+quote, a moved block) and wrote nothing, twice after printing partial progress.
+Each abort cost a test cycle that verified the old code.
+Fix: when the target is shell I did not just write, edit by line number or
+brace-match and read the result back. Verify the change landed, not that the
+patch script finished. This is F42/F52/F62 again: a name or a string that means
+two things.
+Status: fixed (line surgery + grep after)

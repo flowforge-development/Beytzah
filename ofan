@@ -15,14 +15,28 @@
 #   ofan drag  X1 Y1 X2 Y2           press, move, release
 #   ofan key   CHORD...              OS-level: ctrl+c, ctrl+shift+t, Return
 #   ofan type  TEXT                  keyboard text
-#   ofan pos | wheel N | doctor | selftest
+#   ofan pos | wheel N | doctor | selftest | forget [KEEP]
 #
 # Handles: win:PATTERN or win:{uuid}; dom:PORT#SEL (dom:PORT##btn when SEL starts
 # with '#'). Coordinates are global layout pixels, origin top-left. Window boxes
 # are client geometry, no shadow. wm under = topmost window, not newest.
+#
+# Two outputs, and their rules differ. Measured on this machine:
+#   DVI-D-1  0,30  1680x1050     HDMI-A-1  1680,0  1920x1080
+# DVI starts 30px down; HDMI starts at y=0. Absolute input is capped ~100px
+# short of the right edge and has a 100px dead gap at x=1680 (absmap compensates;
+# the closed loop lands anyway). Attention = the monitor the pointer is on.
+#
+# Every action is: screenshot -> controller event -> screenshot. The harness
+# takes both frames itself and returns ONLY a crop of what changed inside the
+# attention monitor, padded 30px. Whole screen changed -> whole monitor shows.
+# A ticking clock will produce a small crop; read it before believing it was you.
+# Frames ring at 400; `ofan forget [KEEP]` deletes history (default: all).
+# No changed field: the image is the evidence. No portal, no consent prompts.
+#
 # Tab can walk focus out of a page into browser chrome: use `dom key` for pages.
-# No portal, no consent prompts. Shots are budgeted per session (OFAN_SHOT_CAP,
-# default 30; --more overrides). Failures name what is actually there.
+# Keys are for text only; chords are refused. Shots are budgeted per session
+# (OFAN_SHOT_CAP default 200; --more overrides). Failures name what is there.
 # --json: {ok,verb,data} | {ok:false,verb,error,msg}
 # Exit: 0 ok 1 usage 2 precondition 3 no_match 4 denied 5 failed
 #
@@ -175,6 +189,61 @@ fi
 SHOTS="$STATE_DIR/screen"
 KEEP="${OFAN_KEEP_SHOTS:-400}"
 
+# The monitor the agent is looking at: the one under the pointer. Two outputs
+# exist and their geometry differs (left starts at y=30, right at y=0), so a
+# diff is reported in the attention monitor's own frame plus a global box.
+attention() {
+  local p px py n x y wh w h
+  p=$("$DIR/mouse" pos 2>/dev/null) || return 1
+  px=${p% *}; py=${p#* }
+  while read -r n x y wh; do
+    w=${wh%x*}; h=${wh#*x}
+    if [ "$x" -le "$px" ] && [ "$px" -lt "$((x + w))" ] \
+       && [ "$y" -le "$py" ] && [ "$py" -lt "$((y + h))" ]; then
+      printf '%s %s %s %s %s\n' "$n" "$x" "$y" "$w" "$h"
+      return 0
+    fi
+  done < <("$DIR/screen" 2>/dev/null)
+  return 1
+}
+
+# diff_crop PRE POST -> {monitor, box, diff}. box is global WxH+X+Y padded 30px.
+# Only the changed crop is returned; the full frames stay on disk. That is the
+# token saving.
+diff_crop() {
+  local pre=$1 post=$2 line mname mx my mw mh a b box W H X Y
+  local x0 y0 x1 y1 gw gh out
+  line=$(attention) || return 1
+  read -r mname mx my mw mh <<< "$line"
+  a=$(mktemp --suffix=.png); b=$(mktemp --suffix=.png)
+  magick "$pre"  -crop "${mw}x${mh}+${mx}+${my}" +repage "$a" 2>/dev/null || true
+  magick "$post" -crop "${mw}x${mh}+${mx}+${my}" +repage "$b" 2>/dev/null || true
+  box=$(magick "$a" "$b" -compose difference -composite -colorspace gray -threshold 5% \
+        -trim -format '%@' info: 2>/dev/null || true)
+  rm -f "$a" "$b"
+
+  if [ -z "$box" ]; then
+    printf '{"monitor":"%s","box":null,"diff":null}\n' "$mname"; return 0
+  fi
+  read -r W H X Y < <(printf '%s' "$box" | sed 's/x/ /; s/+/ /g')
+  if [ -z "$W" ] || [ "$W" -le 1 ]; then
+    printf '{"monitor":"%s","box":null,"diff":null}\n' "$mname"; return 0
+  fi
+
+  x0=$(( X - 30 )); [ "$x0" -lt 0 ] && x0=0
+  y0=$(( Y - 30 )); [ "$y0" -lt 0 ] && y0=0
+  x1=$(( X + W + 30 )); [ "$x1" -gt "$mw" ] && x1=$mw
+  y1=$(( Y + H + 30 )); [ "$y1" -gt "$mh" ] && y1=$mh
+  gw=$(( x1 - x0 )); gh=$(( y1 - y0 ))
+
+  mkdir -p "$SHOTS"
+  out="$SHOTS/$(date +%Y%m%d-%H%M%S-%3N)-diff.png"
+  magick "$post" -crop "${gw}x${gh}+$(( mx + x0 ))+$(( my + y0 ))" +repage "$out" 2>/dev/null || true
+  [ -s "$out" ] || out=""
+  printf '{"monitor":"%s","box":"%sx%s+%s+%s","diff":"%s"}\n' \
+    "$mname" "$gw" "$gh" "$(( mx + x0 ))" "$(( my + y0 ))" "$out"
+}
+
 snap() { # tag -> prints path
   mkdir -p "$SHOTS"
   local out="$SHOTS/$(date +%Y%m%d-%H%M%S-%3N)-$1.png"
@@ -185,6 +254,20 @@ snap() { # tag -> prints path
   printf '%s\n' "$out"
 }
 
+# annotate VERB JSON -> JSON with {monitor,box,diff} merged into data.
+# Called by the wrapper and by tap, so no action can skip its evidence.
+annotate() { # verb json
+  [ -n "${pre_img:-}" ] || { printf '%s\n' "$2"; return 0; }
+  local post diff_json
+  post=$(snap post 2>/dev/null || true)
+  diff_json=null
+  if [ -s "$post" ] && [ -s "$pre_img" ]; then
+    diff_json=$(diff_crop "$pre_img" "$post" 2>/dev/null) || diff_json=null
+  fi
+  printf '%s' "$2" | jq -c --argjson d "$diff_json" \
+    '.data = ((.data // {}) + {monitor:$d.monitor, box:$d.box, diff:$d.diff})'
+}
+
 # ---------- target / tap: one namespace, observe -> act -> observe ----------
 # Handles: win:PATTERN, win:{uuid}, dom:PORT#SEL.
 # A tap always observes before and after: before, to prove the intended thing is
@@ -192,24 +275,6 @@ snap() { # tag -> prints path
 # rather than pressing blind, and it names what it found instead.
 
 js_sel() { jq -Rn --arg s "$1" '$s'; }
-
-obs_dom() { # sel port
-  "$DIR/cdp" ${2:+--port "$2"} eval \
-    "(() => { const e = document.querySelector($(js_sel "$1")); return {u:location.href,t:document.title,a:document.activeElement?(document.activeElement.tagName+(document.activeElement.id?'#'+document.activeElement.id:'')):'',x:e?(e.textContent||'').trim().slice(0,300):null,n:document.body?document.body.innerText.length:0}; })()" \
-    2>/dev/null | jq -Sc . 2>/dev/null | sha256sum | cut -c1-16
-}
-
-obs_win() {
-  "$DIR/wm" list --json 2>/dev/null \
-    | jq -Sc '[.[]|{i:.id,c:.cap,x:.cx,y:.cy,w:.cw,h:.ch,m:.min}]' 2>/dev/null \
-    | sha256sum | cut -c1-16
-}
-
-changed_since() { # before after
-  if [ -z "$1" ] || [ -z "$2" ]; then printf 'unknown'
-  elif [ "$1" = "$2" ]; then printf 'false'
-  else printf 'true'; fi
-}
 
 tap_dom() { # port sel
   local port=$1 sel=$2 rawbox box vx vy vw vh win wx wy cw chh gx gy qsel gate
@@ -225,15 +290,22 @@ tap_dom() { # port sel
   vx=$(jq -r '.data.cx' <<< "$box"); vy=$(jq -r '.data.cy' <<< "$box")
   vw=$(jq -r '.data.viewport.vw' <<< "$box"); vh=$(jq -r '.data.viewport.vh' <<< "$box")
 
-  win=$("$DIR/wm" active) || envelope_err 3 no_match "no active window"
+  # The page belongs to a specific window, not "the active one". Resolve by the
+  # page title - the visible name a human reads in the title bar.
+  local title=""
+  title=$("$DIR/cdp" ${port:+--port "$port"} tabs --json 2>/dev/null | jq -r '.[0].title // empty' 2>/dev/null || true)
+  win=""
+  [ -n "$title" ] && win=$("$DIR/wm" geom "$title" 2>/dev/null || true)
+  [ -n "$win" ] || win=$("$DIR/wm" active 2>/dev/null || true)
+  [ -n "$win" ] || envelope_err 3 no_match "no window for the page (title '$title')"
+  "$DIR/wm" focus --id "$(jq -r .id <<< "$win")" >/dev/null 2>&1 || true
+  sleep 0.1
   wx=$(jq -r '.cx' <<< "$win"); wy=$(jq -r '.cy' <<< "$win")
   cw=$(jq -r '.cw' <<< "$win"); chh=$(jq -r '.ch' <<< "$win")
   [ -n "$wx" ] && [ -n "$cw" ] || envelope_err 3 no_match "active window has no client geometry"
   gx=$(( wx + (cw - vw) + ${vx%.*} )); gy=$(( wy + (chh - vh) + ${vy%.*} ))
   qsel=$(printf '%q' "$sel")
   gate="$DIR/cdp${port:+ --port $port} hit ${vx%.*} ${vy%.*} --expect $qsel"
-
-  before=$(obs_dom "$sel" "$port")
   "$DIR/mouse" click at "$gx" "$gy" --confirm "$gate" --json >/dev/null 2>"$rawerr" || rc=$?
   if [ "$rc" -ne 0 ]; then
     local pmsg; pmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$rawerr" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
@@ -246,10 +318,8 @@ tap_dom() { # port sel
   fi
   rm -f "$rawerr"
   sleep 0.12
-  after=$(obs_dom "$sel" "$port")
   jq -cn --arg h "dom:${port}#${sel}" --argjson x "$gx" --argjson y "$gy" \
-         --arg ch "$(changed_since "$before" "$after")" \
-    '{ok:true,verb:"tap",data:{handle:$h,at:{x:$x,y:$y},changed:($ch=="true")}}'
+    '{ok:true,verb:"tap",data:{handle:$h,at:{x:$x,y:$y}}}'
 }
 
 tap_win() { # pattern-or-id
@@ -259,7 +329,6 @@ tap_win() { # pattern-or-id
   hid=$(jq -r '.id' <<< "$geom")
   gx=$(jq -r '.cx + (.cw/2|floor)' <<< "$geom")
   gy=$(jq -r '.cy + (.ch/2|floor)' <<< "$geom")
-  before=$(obs_win)
   "$DIR/wm" focus --id "$hid" >/dev/null 2>&1 || true
   sleep 0.1
   "$DIR/mouse" at "$gx" "$gy" >/dev/null 2>&1 || true
@@ -271,13 +340,33 @@ tap_win() { # pattern-or-id
   "$DIR/mouse" click left --json >/dev/null 2>&1 || rc=$?
   [ "$rc" -eq 0 ] || envelope_err 5 failed "press failed (rc=$rc)"
   sleep 0.12
-  after=$(obs_win)
   jq -cn --arg h "win:$hid" --argjson x "$gx" --argjson y "$gy" \
-         --arg ch "$(changed_since "$before" "$after")" \
-    '{ok:true,verb:"tap",data:{handle:$h,at:{x:$x,y:$y},changed:($ch=="true")}}'
+    '{ok:true,verb:"tap",data:{handle:$h,at:{x:$x,y:$y}}}'
 }
 
 case "$cmd" in
+  forget)
+    # Delete screenshot history so it cannot bloat context or disk.
+    #   ofan forget [KEEP]   keep the newest KEEP frames (default 0)
+    keep=${1:-0}
+    case "$keep" in ''|*[!0-9]*) envelope_err 1 usage "forget [KEEP]" ;; esac
+    mkdir -p "$SHOTS"
+    total=$(ls -1 "$SHOTS"/*.png 2>/dev/null | wc -l)
+    was=$(du -sk "$SHOTS" 2>/dev/null | cut -f1); was=${was:-0}
+    ls -1t "$SHOTS"/*.png 2>/dev/null | tail -n +"$((keep + 1))" | xargs -r rm -f
+    now=$(ls -1 "$SHOTS"/*.png 2>/dev/null | wc -l)
+    is=$(du -sk "$SHOTS" 2>/dev/null | cut -f1); is=${is:-0}
+    if [ "$JSON" = 1 ]; then
+      jq -cn --argjson kept "${now:-0}" --argjson removed "$((total - now))" \
+             --argjson freed "$((was - is))" \
+        '{ok:true,verb:"forget",data:{kept:$kept,removed:$removed,freed_kb:$freed}}'
+    else
+      printf 'forget: kept %s, removed %s, freed %s KB\n' \
+        "${now:-0}" "$((total - now))" "$((was - is))"
+    fi
+    exit 0
+    ;;
+
   target)
     pat=${1:-.}
     if [ "$JSON" = 1 ]; then
@@ -298,10 +387,12 @@ case "$cmd" in
     exit 0
     ;;
   tap)
-    h=${1:-}; [ -n "$h" ] || envelope_err 1 usage "tap needs a handle: win:PAT / dom:PORT#SEL"
+    h=${1:-}
+    mutating=1; [ -n "$h" ] || envelope_err 1 usage "tap needs a handle: win:PAT / dom:PORT#SEL"
+    pre_img=$(snap pre 2>/dev/null || true)
     shift || true
     case "$h" in
-      win:*) tap_win "${h#win:}" ;;
+      win:*) res=$(tap_win "${h#win:}") || exit $? ;;
       dom:*)
         rest=${h#dom:}
         case "$rest" in
@@ -309,10 +400,11 @@ case "$cmd" in
           *) port=""; sel=$rest ;;
         esac
         [ -n "$sel" ] || envelope_err 1 usage "dom handle needs a selector: dom:PORT#SEL"
-        tap_dom "$port" "$sel"
+        res=$(tap_dom "$port" "$sel") || exit $?
         ;;
       *) envelope_err 1 usage "handle must be win:… or dom:…" ;;
     esac
+    annotate tap "$res"
     exit 0
     ;;
 esac
@@ -369,14 +461,12 @@ fi
 
 # after the action: the result, as an image. Taken even on failure, because a
 # failed action still needs to show what is on screen.
-[ "$mutating" = 1 ] && post_img=$(snap post) || true
-
 # ---------- normalize: tools that speak the envelope pass through ----------
 
 if [ "$rc" -eq 0 ]; then
   if [ "$JSON" = 1 ]; then
-    envelope "$cmd" "$out" | jq -c --arg pre "$pre_img" --arg post "$post_img" --argjson m "$mutating" \
-      'if $m == 1 then (.data = ((.data // {}) + {pre:$pre, post:$post})) else . end'
+    if [ "$mutating" = 1 ]; then annotate "$cmd" "$(envelope "$cmd" "$out")"
+    else envelope "$cmd" "$out"; fi
     exit 0
   fi
   cat "$out"

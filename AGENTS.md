@@ -52,9 +52,20 @@ screenshot -> controller event -> screenshot
   another after, and return both paths as `data.pre` and `data.post`. If the
   pre-capture fails, the action does not happen. You cannot act blind, and you
   do not have to remember to look.
-- **Read the image.** There is no `changed` and no `ok:true` substitution for
-  looking. The post frame is the evidence. Frames live in
-  `~/.local/state/beytzah/screen/`, newest 400 kept, older deleted.
+- **You get a diff crop, not the frames.** Inside the attention monitor (the
+  one under the pointer), the harness compares before/after and returns a crop
+  of the changed region padded 30px, as `data.diff` with `data.box` and
+  `data.monitor`. If the whole monitor changed, the whole monitor shows. Read
+  the crop; it is the evidence. Ambient motion (a clock, a spinner) can appear
+  in a crop you did not cause - check *what* changed, not just that something
+  did.
+- **Two outputs, different rules.** DVI-D-1 is at 0,30 (1680x1050); HDMI-A-1 is
+  at 1680,0 (1920x1080). The left output starts 30px lower. Absolute input has a
+  100px dead gap at x=1680 and is capped ~100px short of the right edge; the
+  closed loop still lands. Attention follows the pointer, so move it onto the
+  output you mean to act on.
+- **History is ringed at 400 frames.** `ofan forget [KEEP]` deletes them (default
+  keeps 0). Do it when a task ends; do not carry frames between tasks.
 - **The mouse snaps.** One absolute jump, at most one read and one correction.
   No step loop, no gain learner, no visible stepping.
 - **No chords.** `ofan key` refuses ctrl/alt/super/meta with exit 1. Text is

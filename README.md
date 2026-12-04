@@ -141,6 +141,25 @@ on the chrome, not the page.
 - **Drag outside web apps** — `mouse drag` is proven against a text selection;
   window-title drags and file drops are unproven.
 
+### The loop
+
+```
+screenshot -> controller event -> screenshot
+```
+
+Every action captures before and after, and returns **only a crop of what
+changed inside the monitor under the pointer**, padded 30px:
+
+```
+{"ok":true,"verb":"click","data":{"button":"left","at":{"x":3076,"y":506},
+ "monitor":"HDMI-A-1","box":"431x259+1680+0","diff":"…-diff.png"}}
+```
+
+Whole monitor changed -> whole monitor shows (a raised window is most of the
+frame). `data.diff` is null when nothing changed. Frames ring at 400;
+`ofan forget [KEEP]` deletes history (default: all). There is no `changed`
+field - the image is the evidence.
+
 ## Agent rules
 
 Operating contract for agents driving this machine: `AGENTS.md`. Short version:
