@@ -141,6 +141,12 @@ on the chrome, not the page.
 - **Drag outside web apps** — `mouse drag` is proven against a text selection;
   window-title drags and file drops are unproven.
 
+## Agent rules
+
+Operating contract for agents driving this machine: `AGENTS.md`. Short version:
+click the visible target (keys are for text), never invent media unless asked,
+no process management, no portal, verify before pressing.
+
 ## House rules
 
 - **One file, one job.** If a piece starts doing two jobs, split it.

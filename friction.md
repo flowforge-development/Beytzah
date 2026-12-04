@@ -581,3 +581,32 @@ setter, and KWin scripting cannot set it.
 Fix: needs a keydown/keyup primitive (hold Meta) so KWin's interactive move is
 reachable, or a KWin script/plugin. Cosmetic, not on the task path.
 Status: open
+
+### F54 — Invented an image pipeline the app already had
+Asked for "a gif of Dr Eggman with a speech bubble", I generated one and
+composited it instead of using Discord's own GIF search. Unrequested AI art is
+not the task, and it produces a different object: it cannot be replaced by
+picking another search result.
+Fix: AGENTS.md - never invent media unless explicitly asked; use the app's own
+picker/search/files first. Image generation is a last resort requiring
+permission.
+Status: fixed (rule recorded)
+
+### F55 — Chords to navigate instead of clicks
+Used Ctrl+K (quick switcher), Ctrl+L (chooser location bar), Ctrl+V,
+Super+Left/Right to *navigate*. Outcomes: the quick switcher had no #main under
+the server and lied by omission; Ctrl+L navigated instead of selecting and ate
+the path; Super+Left/Right tiled windows that then could not be restored; Ctrl+V
+pasted nothing because the X11->Wayland image clipboard was not bridged.
+Every one of these is silent failure with no evidence at press time.
+Fix: AGENTS.md - click the visible target; keys are for text only, or when no
+visible target exists. A click is provable by the gate; a chord is not.
+Status: fixed (rule recorded)
+
+### F56 — `wm` is the last tool that does not speak the envelope
+Read `.data` off raw `wm geom` twice in one task and reported nulls as if the
+window had vanished. Same class as F42, still live because `wm` is the only verb
+that returns unwrapped JSON while `ofan` wraps it.
+Fix: make `wm` emit `{ok,verb,data}` itself; then `ofan` has no normalizer left
+to get wrong.
+Status: open
