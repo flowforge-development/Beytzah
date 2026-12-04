@@ -14,7 +14,8 @@
 # pointer. Returns only:
 #   {"ok":true,"verb":"move","data":{"monitor":{"name","w","h"},"pointer":{"x","y"},
 #    "box":"WxH+X+Y","diff":"path.png"}}
-# Frames include the pointer, so a move shows as a crop where the mouse went.
+# Frames include the pointer. A move returns a 360x360 window at the
+# destination, not a changed-pixel bbox - ambient motion dominates the bbox.
 # Your own shell output changes the screen too; read the crop, do not assume.
 # Two outputs differ: DVI-D-1 0,30 1680x1050; HDMI-A-1 1680,0 1920x1080.
 # Coordinates are global; attention = pointer's monitor. No chords, no portal.
@@ -245,7 +246,7 @@ snap() { # tag -> prints path
 
 # annotate VERB JSON -> JSON with {monitor,box,diff} merged into data.
 # Called by the wrapper and by tap, so no action can skip its evidence.
-annotate() { # verb json  (json is ignored for actions; the evidence replaces it)
+annotate() { # verb json
   local line mn mx my mw mh ptr px py post diff_json
   line=$(attention) || { printf '%s\n' "$2"; return 0; }
   read -r mn mx my mw mh <<< "$line"
@@ -253,9 +254,36 @@ annotate() { # verb json  (json is ignored for actions; the evidence replaces it
   px=${ptr% *}; py=${ptr#* }
   post=""; diff_json=null
   if [ -n "${pre_img:-}" ]; then
+    sleep 0.15                       # let the compositor draw the result
     post=$(snap post 2>/dev/null || true)
-    [ -s "$post" ] && diff_json=$(diff_crop "$pre_img" "$post" 2>/dev/null) || diff_json=null
   fi
+
+  case "$1" in
+    move|at)
+      # A move's evidence is where the pointer ended up. A changed-pixel bbox
+      # here is dominated by ambient motion (clock, badges) and can span the
+      # whole monitor, which is exactly what "the mouse move did not show" was.
+      if [ -s "$post" ]; then
+        local half=150 x0 y0 w h
+        x0=$(( px - mx - half )); [ "$x0" -lt 0 ] && x0=0
+        y0=$(( py - my - half )); [ "$y0" -lt 0 ] && y0=0
+        w=$(( half * 2 + 60 )); [ $(( x0 + w )) -gt "$mw" ] && w=$(( mw - x0 ))
+        h=$(( half * 2 + 60 )); [ $(( y0 + h )) -gt "$mh" ] && h=$(( mh - y0 ))
+        mkdir -p "$SHOTS"
+        local out="$SHOTS/$(date +%Y%m%d-%H%M%S-%3N)-move.png"
+        magick "$post" -crop "${w}x${h}+$(( mx + x0 ))+$(( my + y0 ))" +repage "$out" 2>/dev/null || true
+        [ -s "$out" ] || out=""
+        diff_json=$(jq -cn --arg m "$mn" --arg b "${w}x${h}+$(( mx + x0 ))+$(( my + y0 ))" --arg d "$out" \
+          '{monitor:$m,box:$b,diff:$d}')
+      fi
+      ;;
+    *)
+      if [ -s "$post" ] && [ -s "$pre_img" ]; then
+        diff_json=$(diff_crop "$pre_img" "$post" 2>/dev/null) || diff_json=null
+      fi
+      ;;
+  esac
+
   jq -cn --arg v "$1" --arg mn "$mn" --argjson mw "$mw" --argjson mh "$mh" \
          --argjson px "${px:-null}" --argjson py "${py:-null}" --argjson d "$diff_json" \
     '{ok:true,verb:$v,data:{

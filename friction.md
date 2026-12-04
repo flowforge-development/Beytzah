@@ -752,3 +752,27 @@ brace-match and read the result back. Verify the change landed, not that the
 patch script finished. This is F42/F52/F62 again: a name or a string that means
 two things.
 Status: fixed (line surgery + grep after)
+
+### F69 — Changed-pixel bbox is dominated by ambient motion
+A move from 2600 to 2700 on HDMI returned a 243x87 crop at the top of the
+monitor: the clock ticked and the bounding box covered the clock, while the
+cursor either had not been drawn yet (one-frame compositor lag) or was
+swamped by the bbox spanning everything between the two changes.
+Two causes, two fixes:
+- settle 150ms after the action before the post frame, so the compositor has
+  drawn the result;
+- move/at no longer use the bbox at all - they return a fixed 360x360 window
+  centered on the destination, where the pointer is by definition. Verified:
+  the crop has the I-beam dead center.
+Other actions still use the bbox and can still return a whole-monitor crop when
+z-order or focus changed (F66). That is correct, not noise.
+Status: fixed (moves) / documented (other actions)
+
+### Context convergence
+What an action costs in context is now one line: monitor dims, pointer, box,
+diff path. Deleted along the way: the action echo (button/at/chars/chords -
+same information as the crop, at a second address), pre/post frame paths, the
+changed field, and the pre-capture's own shape. Help 34 -> 21 lines. AGENTS.md
+rewritten from overlapping sections to the loop, payload and rules; detail moved
+to friction.md, which is read on failure, not before.
+Status: fixed
