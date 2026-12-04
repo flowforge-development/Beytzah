@@ -95,6 +95,22 @@ which is why I5 exists.
 
 ---
 
+## Tier 1 verdict — probed 2026-12-04, three paths, none free
+
+| path | result | blocker |
+|---|---|---|
+| **RemoteDesktop portal + libei** | **exact 1:1 absolute** (`800,400` -> `800,400`); buttons, scroll, chords all work; one libei client per EIS fd, so a daemon must hold the session | consent **per session**; no `restore_token` is issued for a bare host binary (empty app_id), so KDE cannot remember. One prompt per boot at best, per move in the worst case |
+| **uinput ABS + BTN_LEFT** | accepted and moves, but **accelerated**: landing depends on the jump vector (changing y by 40 changed x by 100). Not absolute | it is the same plant problem as relative, wearing an absolute API |
+| **uinput ABS + stylus class** | unaccelerated, but **not 1:1**: ask `2100` lands `1749`, and the y axis is inert. It is mapped to one output with its own scale | needs reverse-engineering KWin's tablet->output mapping for a gain of nothing over relative |
+| **KWin scripting** | `workspace.cursorPos` is **read-only** (`Cannot assign to read-only property`) | absolute input cannot come from KWin scripting; only a C++ effect plugin (Tier 5) |
+
+Conclusion: there is no lowest-layer absolute position for free on this stack.
+The portal is exact but gated; uinput absolute is either accelerated or
+mis-mapped. **The relative closed loop stays**, and the pre-press gate (I0) is
+what actually raised output quality — a miss becomes a named refusal instead of
+a theory. Revisit only if a task needs pixel-exact placement where the gate
+cannot reach (native apps with no DOM and no window capture).
+
 ## Tier 1 — replace the plant (the one-swoop)
 
 **Probed on this machine, just now:**
@@ -191,6 +207,16 @@ half and letting the compositor own it.
 Then stop patching and write the plugin.
 
 ---
+
+## Harness rule learned the hard way
+
+**Normalize only the shapes you can measure.** The dispatcher was right to stop
+parsing verb output (one envelope, tools own their shape). It was wrong to
+normalize *geometry*: every attempt to derive an origin, a scale, or a mapping
+produced a silent lie (F29, F35, F42, F43, and four more). Absolute coordinates,
+origins, and regions are either measured with an oracle or asked for with an
+API — never computed from a format. Pointer-relative shapes are safe to
+normalize; absolute geometry is not.
 
 ## Not converging
 
