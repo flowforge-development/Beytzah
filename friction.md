@@ -610,3 +610,31 @@ that returns unwrapped JSON while `ofan` wraps it.
 Fix: make `wm` emit `{ok,verb,data}` itself; then `ofan` has no normalizer left
 to get wrong.
 Status: open
+
+### F57 — Chained verbs don't abort; a failed gate is absorbed downstream
+`click at ... --confirm` returned `{ok:false}` (the gate refused), and the next
+`type` and `key Return` still returned `{ok:true}`. So a three-step sequence
+silently did nothing: 44 chars typed into whatever had focus, Enter sent
+nothing, and no verb reported failure. The individual verbs were honest; the
+*composition* was not.
+Fix: a failed verb in a chain must stop the chain. For now, check `.ok` after
+every action before issuing the next one. The real fix is a transaction verb
+that takes the whole sequence (`ofan send "text"` = focus, type, press, observe)
+and refuses as one unit.
+Status: open
+
+### F58 — Piping the envelope through `.data` deletes the failure
+I ran `ofan --json click ... | jq -c .data` and got `null`. That looked like
+"click succeeded with no data" and I moved on; it actually meant
+`{ok:false,...,data:null}`. The pipe threw away the only field that mattered.
+Fix: read `.ok` first, or print the raw envelope. This is the same class as
+F52 - a consumer deciding the shape instead of asking - but self-inflicted in
+one line of shell rather than in code.
+Status: fixed (rule: check .ok before .data)
+
+### Verified on the picker path (no new friction)
+Discord GIF search (Klipy) works by click: toolbar GIF button -> search field
+-> type "lain" -> click result, and the result posts immediately. That is the
+whole flow a human uses, and it needed no image generation. Search took one
+capture to see results; the field and result tiles were found by cropping at
+1:1 rather than guessing from a scaled view.
