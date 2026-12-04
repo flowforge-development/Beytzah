@@ -44,7 +44,7 @@ export default Plugin.define({
 
       if (n === 1 || n % EVERY === 0) {
         const n = spent()
-        const cap = Number(process.env.OFAN_SHOT_CAP ?? 30) || 30
+        const cap = Number(process.env.OFAN_SHOT_CAP ?? 200) || 200
         event.system.push({
           type: "text",
           text: `[operating reminder] ${REMINDER}\n[captures this session: ${n}/${cap}]`,

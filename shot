@@ -59,7 +59,7 @@ mkdir -p "$(dirname "$out")"
 
 # Budget is the stop condition: a capture that cannot be justified is a
 # capture that should have been an answer. Refuse rather than silently spend.
-cap="${OFAN_SHOT_CAP:-30}"
+cap="${OFAN_SHOT_CAP:-200}"
 spent=0
 if [ -f "$LEDGER" ]; then
   # Budget is per session when we know the session; the ledger itself is

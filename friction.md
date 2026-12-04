@@ -638,3 +638,52 @@ Discord GIF search (Klipy) works by click: toolbar GIF button -> search field
 whole flow a human uses, and it needed no image generation. Search took one
 capture to see results; the field and result tiles were found by cropping at
 1:1 rather than guessing from a scaled view.
+
+### F59 — `type` has no target precondition; it lies
+Clicked the message *pane* (not the composer), then `type z`. It returned
+`{ok:true,changed:true}` and the composer stayed empty - the character went
+nowhere. `changed` was true because the click's own effect was still in the
+frame, so a post-hoc diff cannot distinguish "typed into a field" from "typed
+into the void".
+Fix: type must name its target. For pages, `ofan dom type --in SEL` (CDP
+Input.insertText after focus). For native apps, click the field, capture, and
+require the field's caret/placeholder state to be visible before typing. Until
+then the rule is: click the field, look, then type.
+Status: open
+
+### F60 — The look gate costs two full captures per action
+Measured: each mutating verb takes a gate capture plus a refresh capture, on
+top of any explicit `see`. That is the price of "working over cost", accepted
+by decision, but it is now the dominant cost in a task: ~2 extra captures per
+click. The ledger cap was raised 30 -> 200 for the same reason.
+Fix: none wanted. Recorded so the cost is visible and so a future speed pass
+knows exactly what it would be trading away.
+Status: accepted by design
+
+### F61 — Gate threshold vs animation (untested risk)
+The gate diffs a 480px grayscale frame with mean threshold 0.03. A playing GIF
+or a typing indicator can occupy more than 3% of the screen, which would make
+the gate refuse a legitimate action as "screen changed". Not observed yet -
+the test page and Discord were quiet during testing.
+Fix: if it bites, mask the region under the pointer, or compare only the
+target window, or raise the threshold. Do not disable the gate.
+Status: open (risk recorded)
+
+### Chords are now structurally impossible
+`ofan key` refuses any chord containing ctrl/alt/super/meta with exit 1:
+  "mouse: chords are disabled for the agent (use click); OFAN_ALLOW_CHORDS=1 to override"
+Text entry stays `type`. This is the F55 rule moved out of the prompt and into
+the tool: the agent cannot reach for a shortcut even when annoyed.
+Status: fixed (enforced)
+
+### No action without a fresh look
+`look_require` now runs inside `ofan` for every mutating verb: no look file ->
+exit 2 `stale_look`; look older than OFAN_LOOK_TTL (45s) -> exit 2; mean diff
+above OFAN_LOOK_DIFF (0.03) -> exit 2 "screen changed since your last look".
+After a successful action the harness captures the result, computes
+`changed:true|false`, and stores it as the new look. `see` stores the look
+itself. Verified:
+  click with no look        -> {"error":"stale_look","msg":"no look recorded; run: ofan see"} rc=2
+  see, then click           -> {"ok":true,...,"changed":true,"look_refreshed":true}
+  chord                     -> {"error":"usage","msg":"...chords are disabled..."} rc=1
+Status: fixed (enforced)

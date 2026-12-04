@@ -288,6 +288,17 @@ case "${1:-}" in
   key)
     shift
     [ $# -ge 1 ] || { usage; exit 1; }
+    # Chords are for humans. Navigation by keybind fails silently and leaves no
+    # evidence; the agent clicks. Text input is `type`.
+    for ch in "$@"; do
+      case "$ch" in
+        *ctrl*|*alt*|*super*|*meta*)
+          [ "${OFAN_ALLOW_CHORDS:-0}" = 1 ] || {
+            echo "mouse: chords are disabled for the agent (use click); OFAN_ALLOW_CHORDS=1 to override" >&2
+            exit 1
+          } ;;
+      esac
+    done
     evs=()
     used=()
     for chord in "$@"; do

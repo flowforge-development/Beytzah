@@ -39,6 +39,19 @@ use, not preferences. Read before acting.
   remember a bare binary. If a capability needs a broker, delete the
   requirement instead of fighting the broker.
 
+## Enforced by the harness, not memory
+
+These two are not conventions I am trusted to follow; the tools refuse otherwise.
+
+- **No action without a fresh look.** Every mutating verb runs `look_require`
+  first: no look -> exit 2 `stale_look`; look older than 45s -> exit 2; mean
+  diff above 0.03 -> exit 2 "screen changed since your last look". After the
+  action the harness captures the result, reports `changed:true|false`, and
+  stores it as the new look. So the loop is forced: see, act, see.
+- **No chords.** `ofan key` refuses ctrl/alt/super/meta with exit 1. Text is
+  `type`. Navigation is `click`. `OFAN_ALLOW_CHORDS=1` exists for a human and
+  should not be set by an agent.
+
 ## Verify, then press
 
 - No press without a pre-press observation of the press point (I0). Use
