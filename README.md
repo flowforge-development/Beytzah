@@ -61,11 +61,11 @@ origin is a lie waiting to become a misclick.
 
 | command | file | what it does |
 |---|---|---|
-| `ofan` | `ofan` | dispatcher: `state` `see` `win` `dom` `move` `click` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
+| `ofan` | `ofan` | dispatcher: `state` `see` `win` `dom` `move` `click` `press` `down` `up` `drag` `key` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
 | `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `-w`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
 | `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `under` (topmost window under the pointer), `focus` (unminimize + activate); all take `--id UUID` |
-| `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `box CSS`, `eval`, `click CSS`, `fill`, `key CHORD`, `focus`, `scroll`, `shot`, `nav`; refuses to guess between multiple endpoints |
-| `mouse` | `mouse` | closed-loop absolute move from real cursor position; `click [BTN] [at X Y]`; `down`/`up`; `drag X1 Y1 X2 Y2`; `key CHORD` (OS-level); `type` |
+| `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `box CSS`, `hit X Y --expect SEL` (what is under a point), `eval`, `click CSS`, `fill`, `key CHORD`, `focus`, `scroll`, `shot`, `nav`; refuses to guess between multiple endpoints |
+| `mouse` | `mouse` | closed-loop absolute move from real cursor position; `click [BTN] [at X Y] [--confirm CMD]` — **refuses to press unless CMD says the point is right**; `down`/`up`; `drag X1 Y1 X2 Y2`; `key CHORD` (OS-level); `type` |
 | `wheel` | `wheel` | scroll notches via a short-lived uinput device (no daemon) |
 | `cursorpos` | `cursorpos` | the real pointer position from KWin, one probe, `X Y` |
 | `screen` | `screen` | monitor geometry for coordinate math |
@@ -98,6 +98,17 @@ reminder injects the same count, and `ofan state` reports
 (topmost first); `windowList()` is creation order and will hand you the wrong
 window. Clicks go to the topmost window under the pointer, which is not
 necessarily the newest.
+
+**No press without a pre-press observation.** A human moves, sees the button
+under the cursor, then clicks. An agent that does both in one step has no moment
+where that is true — so when it misses it has no evidence and starts theorising.
+That is the spiral. Every press therefore takes a *gate*: a command that must
+exit 0 first. `ofan press SEL` is the composed path — resolve the box, move,
+ask the DOM what is under the pointer (`cdp hit`), press only on a match, and
+name the culprit when it refuses.
+
+    ofan press '#btn' --port 9333
+    -> "mouse: refused: cdp: MISMATCH at 200,300: DIV#pad ''  (wanted #btn)"
 
 **Keys: protocol before OS.** `ofan dom key ctrl+a` goes through CDP and cannot
 miss its target. `ofan key` is OS-level and depends on the page holding DOM

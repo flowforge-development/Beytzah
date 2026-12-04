@@ -6,6 +6,7 @@
   cdp eval EXPR                     evaluate JS, print JSON
   cdp click CSS [--index N]         click element center via Input domain
   cdp box CSS [--index N]           element rect in viewport px: x,y top-left, cx,cy center
+  cdp hit X Y [--expect SEL]        what is at a viewport point, and does it match SEL
   cdp fill CSS TEXT                 set input value + fire input/change
   cdp type TEXT                     insert text into focused element
   cdp scroll [CSS] --dy N [--dx N]  scroll page or element
@@ -307,6 +308,53 @@ def main(argv):
                 ws.eval(f"window.scrollBy({dx}, {dy}); true")
                 what = "page"
             print(f"scrolled {what} by {dx},{dy}")
+            return 0
+
+        if cmd == "hit":
+            if len(rest) < 2:
+                die("hit needs X Y", 1)
+            try:
+                hx, hy = float(rest[0]), float(rest[1])
+            except ValueError:
+                die("hit needs numeric X Y", 1)
+            expect = None
+            r = list(rest[2:])
+            if "--expect" in r:
+                i = r.index("--expect")
+                expect = r[i + 1]
+            got = ws.eval(
+                "(() => { const e = document.elementFromPoint(%s, %s);"
+                " if (!e) return null;"
+                " const r = e.getBoundingClientRect();"
+                " return {tag:e.tagName, id:(e.id||''),"
+                "   text:(e.innerText||e.value||'').slice(0,80),"
+                "   cx:r.x+r.width/2, cy:r.y+r.height/2}; })()" % (hx, hy))
+            if not got:
+                die(f"nothing at {hx},{hy}", 3)
+            if expect:
+                m = ws.eval(
+                    "(() => { const e = document.elementFromPoint(%s, %s);"
+                    " if (!e) return false;"
+                    " try { return e.matches(%s) || !!e.closest(%s); }"
+                    " catch (e) { return null; } })()"
+                    % (hx, hy, js_str(expect), js_str(expect)))
+                if m is None:
+                    die(f"bad selector {expect!r}", 1)
+                got["expect"] = expect
+                got["matches"] = bool(m)
+            print(json.dumps(got, indent=2) if as_json else
+                  "%s%s %.0f,%.0f%s" % (got["tag"], ("#" + got["id"]) if got["id"] else "",
+                                        got["cx"], got["cy"],
+                                        "" if "matches" not in got else
+                                        ("  match" if got["matches"] else "  MISMATCH")))
+            if expect and not got.get("matches"):
+                # Human line on stderr: an error path must not look like data.
+                where = ("#%s" % got["id"]) if got["id"] else ""
+                print("cdp: MISMATCH at %.0f,%.0f: %s%s %r  (wanted %s)"
+                      % (hx, hy, got["tag"], where,
+                         (got["text"] or "").strip()[:40], expect),
+                      file=sys.stderr)
+                sys.exit(3)
             return 0
 
         if cmd == "key":

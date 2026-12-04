@@ -6,6 +6,8 @@
 #   ofan dom    tabs|text|box|eval|click|fill|key|focus|scroll|shot|nav  (cdp)
 #   ofan move X Y              put the pointer at a global point      (mouse)
 #   ofan click [BTN] [at X Y]  click, atomically, if asked            (mouse)
+#   ofan press SEL [--port P]  aim at a DOM element, confirm it is under the
+#                              pointer, then press. Refuses on mismatch.
 #   ofan down|up [BTN]         hold or release only                   (mouse)
 #   ofan drag X1 Y1 X2 Y2      press, move, release                   (mouse)
 #   ofan key    CHORD...       OS-level: ctrl+c, ctrl+shift+t, Return  (mouse)
@@ -46,6 +48,24 @@ envelope_err() { # code error msg
     printf 'ofan %s: %s\n' "$cmd" "$3" >&2
   fi
   exit "$1"
+}
+
+# The envelope rule, in one place. Tools that already speak {ok,...} pass
+# through; anything else is lifted into data. The dispatcher and press/state
+# both call this, so no caller can invent a shape.
+envelope() { # verb file
+  if [ -s "$2" ]; then
+    if jq -e 'type == "object" and has("ok")' <"$2" >/dev/null 2>&1; then
+      cat "$2"
+      return 0
+    fi
+    local d
+    d=$(jq -c '.' <"$2" 2>/dev/null) \
+      || d=$(jq -Rs '.' <"$2" 2>/dev/null) || d=null
+    jq -cn --arg v "$1" --argjson d "$d" '{ok:true,verb:$v,data:$d}'
+  else
+    jq -cn --arg v "$1" '{ok:true,verb:$v,data:null}'
+  fi
 }
 
 # ---------- state: the one call that answers "where am I" ----------
@@ -140,6 +160,65 @@ if [ "$cmd" = state ]; then
   exit 0
 fi
 
+# ---------- press: aim -> observe -> act ----------
+# The only click path for a page. Resolve the element box, lift it to global
+# coords, move, ask the DOM what is under the pointer, press only on a match.
+if [ "$cmd" = press ]; then
+  port=""
+  sel=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --port) port="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) sel="$1"; shift ;;
+  esac; done
+  [ -n "$sel" ] || { usage; exit 1; }
+
+  rawbox=$(mktemp); rawerr=$(mktemp)
+  if ! "$DIR/cdp" ${port:+--port "$port"} box "$sel" --json >"$rawbox" 2>"$rawerr"; then
+    bmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$rawerr" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$rawbox" "$rawerr"
+    envelope_err 3 no_match "${bmsg:-no element matching $sel}"
+  fi
+  rm -f "$rawerr"
+  box=$(envelope "dom box" "$rawbox")
+  rm -f "$rawbox"
+  vx=$(jq -r '.data.cx' <<< "$box")
+  vy=$(jq -r '.data.cy' <<< "$box")
+  vw=$(jq -r '.data.viewport.vw' <<< "$box")
+  vh=$(jq -r '.data.viewport.vh' <<< "$box")
+
+  win=$("$DIR/wm" active) || envelope_err 3 no_match "no active window to press into"
+  wx=$(jq -r '.cx' <<< "$win"); wy=$(jq -r '.cy' <<< "$win")
+  cw=$(jq -r '.cw' <<< "$win"); chh=$(jq -r '.ch' <<< "$win")
+  [ -n "$wx" ] && [ -n "$cw" ] || envelope_err 3 no_match "active window has no client geometry"
+  [ "$cw" -gt 0 ] && [ "$chh" -gt 0 ] || envelope_err 3 no_match "active window has no client geometry"
+
+  gx=$(( wx + (cw - vw) + ${vx%.*} ))
+  gy=$(( wy + (chh - vh) + ${vy%.*} ))
+  qsel=$(printf '%q' "$sel")
+  gate="$DIR/cdp${port:+ --port $port} hit ${vx%.*} ${vy%.*} --expect $qsel"
+
+  # never pass a literal 0: --json is a flag, not a value
+  pjs=()
+  [ "$JSON" = 1 ] && pjs+=(--json)
+
+  rc=0
+  errf=$(mktemp)
+  "$DIR/mouse" click at "$gx" "$gy" --confirm "$gate" "${pjs[@]}" 2>"$errf" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    pmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$errf" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$errf"
+    case "$rc" in
+      3) envelope_err 3 no_match "${pmsg:-the element under the pointer is not $sel}" ;;
+      2) envelope_err 2 precondition "${pmsg:-pointer could not be placed}" ;;
+      *) envelope_err 5 failed "${pmsg:-press failed (rc=$rc)}" ;;
+    esac
+  fi
+  rm -f "$errf"
+  [ "$JSON" = 1 ] || printf 'pressed %s at %s,%s\n' "$sel" "$gx" "$gy"
+  exit 0
+fi
+
 # ---------- dispatch ----------
 
 case "$cmd" in
@@ -175,22 +254,12 @@ fi
 
 # ---------- normalize: tools that speak the envelope pass through ----------
 
-data=null
-if [ -s "$out" ]; then
-  if jq -e 'type == "object" and has("ok")' <"$out" >/dev/null 2>&1; then
-    cat "$out"            # the tool already answered in the protocol
-    exit "$rc"            # ...including its exit code: failure must survive
-  fi
-  data=$(jq -c '.' <"$out" 2>/dev/null) \
-    || data=$(jq -Rs '.' <"$out" 2>/dev/null) || data=null
-fi
-
 if [ "$rc" -eq 0 ]; then
   if [ "$JSON" = 1 ]; then
-    jq -cn --arg v "$cmd" --argjson d "$data" '{ok:true,verb:$v,data:$d}'
-  else
-    cat "$out"
+    envelope "$cmd" "$out"
+    exit 0
   fi
+  cat "$out"
   exit 0
 fi
 
