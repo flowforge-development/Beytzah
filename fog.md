@@ -65,7 +65,7 @@ Deletes: F02 and the entire "why did it fail" spiral. Verified live:
 The refusal names the culprit. That is the difference between a bad action and a
 bad theory.
 
-### I1 — `ok` implies observed
+### I1 — `ok` implies observed  · lit, built
 Every mutation returns evidence, or `unverified:true` and a loud warning. There
 is no third option.
 Deletes: the silent-lie class. F02, F29, F35, F39, F42, F44 were all one
@@ -77,13 +77,18 @@ consumer derives any of it.
 Deletes: F04, F05, F16, F18, F19, F43. This class has already recurred four
 times in three sessions; it is structural.
 
-### I3 — one target namespace
+### I3 — one target namespace  · lit, built
 `{kind:"win"|"dom"|"ocr", id, box, text, source}`. Every action takes a handle;
 nothing takes a regex and hopes.
 Deletes: F06, F07, F08, F14, F20, F21, F24, plus the whole "no matching window"
 family. Nine friction entries, one shape.
 
-### I4 — an action is attempt + observation
+Built as handles, not a struct: `win:PAT`, `win:{uuid}`, `dom:PORT#SEL`.
+`ofan target [PAT]` lists them; `ofan tap HANDLE` is the only action verb and
+takes either kind. `press` is deleted - it was the same action for one kind
+only, which is exactly the guessing this removes.
+
+### I4 — an action is attempt + observation  · lit, built
 `click`/`drag`/`type` return `changed:true|false|unknown` from a window-geometry
 hash or DOM diff, not from "the command exit 0'd".
 Deletes: F02. Turns "did it work" into a fact. Costs one observation per action,

@@ -61,7 +61,7 @@ origin is a lie waiting to become a misclick.
 
 | command | file | what it does |
 |---|---|---|
-| `ofan` | `ofan` | dispatcher: `state` `see` `win` `dom` `move` `click` `press` `down` `up` `drag` `key` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
+| `ofan` | `ofan` | dispatcher: `state` `target` `tap` `see` `win` `dom` `move` `at` `click` `down` `up` `drag` `key` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
 | `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `-w`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
 | `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `under` (topmost window under the pointer), `focus` (unminimize + activate); all take `--id UUID` |
 | `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `box CSS`, `hit X Y --expect SEL` (what is under a point), `eval`, `click CSS`, `fill`, `key CHORD`, `focus`, `scroll`, `shot`, `nav`; refuses to guess between multiple endpoints |
@@ -82,8 +82,11 @@ space per output; the loop absorbs both, so neither needs reverse-engineering.
 The RemoteDesktop portal is exact but asks per session and will not remember a
 bare binary, so nothing in the agent path uses it.
 
-Every press is gated by an observation of the press point (I0). Details:
-`fog.md`.
+Every press is gated by an observation of the press point (I0). `ofan tap` is
+the one action verb: it takes a handle (`win:PAT`, `dom:PORT#SEL`), aims,
+observes that the handle is really under the pointer, presses, then observes
+again and reports `changed:true|false|unknown`. It refuses instead of pressing
+blind, and names what it found. Details: `fog.md`.
 
 ### The protocol
 

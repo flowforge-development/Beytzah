@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
-# ofan — Ophanim: the body the agent wears on the desktop.
-#   ofan state                 where am I: pointer, monitor, window, targets, budget
-#   ofan see    ...            screenshot with real pixel geometry   (shot)
-#   ofan win    list|geom|under|active|focus ...   windows            (wm)
-#   ofan dom    tabs|text|box|eval|click|fill|key|focus|scroll|shot|nav  (cdp)
-#   ofan at     X Y            absolute hint + closed-loop exact landing (mouse)
-#   ofan move X Y              relative closed-loop move                (mouse)
-#   ofan click [BTN] [at X Y]  click, atomically, if asked            (mouse)
-#   ofan press SEL [--port P]  aim at a DOM element, confirm it is under the
-#                              pointer, then press. Refuses on mismatch.
-#   ofan down|up [BTN]         hold or release only                   (mouse)
-#   ofan drag X1 Y1 X2 Y2      press, move, release                   (mouse)
-#   ofan key    CHORD...       OS-level: ctrl+c, ctrl+shift+t, Return  (mouse)
-#   ofan type   TEXT           keyboard text input                    (mouse)
-#   ofan pos                   real cursor position                   (mouse)
-#   ofan wheel  N              scroll notches, positive = down        (wheel)
-#   ofan doctor                check every dependency                 (doctor)
-#   ofan selftest              prove the body works                   (selftest)
+# ofan — Ophanim: the desktop body. Structured interfaces first, pixels last.
 #
+#   ofan state                       pointer, monitor, focused window, endpoints, budget
+#   ofan target [PAT]                list handles: win:UUID, dom:PORT
+#   ofan tap HANDLE                  aim, observe, press, observe -> changed
+#   ofan see   [-m|-w|--active|--window PAT|--crop X,Y,W,H] [--cursor] [out.png]
+#   ofan win   list|geom|under|active|focus PAT     [--id UUID]
+#   ofan dom   [--port P] tabs|text|box SEL|hit X Y --expect SEL|click SEL|key CHORD|
+#                  focus|scroll N|shot|nav URL
+#   ofan move  X Y                   relative closed loop
+#   ofan at    X Y                   absolute hint + closed-loop landing
+#   ofan click [BTN] [at X Y] [--confirm CMD]
+#   ofan down|up [BTN]               hold or release only
+#   ofan drag  X1 Y1 X2 Y2           press, move, release
+#   ofan key   CHORD...              OS-level: ctrl+c, ctrl+shift+t, Return
+#   ofan type  TEXT                  keyboard text
+#   ofan pos | wheel N | doctor | selftest
 #
-# Rule: prefer dom over see. Pixels are the fallback, not the default.
+# Handles: win:PATTERN or win:{uuid}; dom:PORT#SEL (dom:PORT##btn when SEL starts
+# with '#'). Coordinates are global layout pixels, origin top-left. Window boxes
+# are client geometry, no shadow. wm under = topmost window, not newest.
+# Tab can walk focus out of a page into browser chrome: use `dom key` for pages.
+# No portal, no consent prompts. Shots are budgeted per session (OFAN_SHOT_CAP,
+# default 30; --more overrides). Failures name what is actually there.
+# --json: {ok,verb,data} | {ok:false,verb,error,msg}
+# Exit: 0 ok 1 usage 2 precondition 3 no_match 4 denied 5 failed
+#
 set -euo pipefail
 
 DIR="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
@@ -161,64 +167,137 @@ if [ "$cmd" = state ]; then
   exit 0
 fi
 
-# ---------- press: aim -> observe -> act ----------
-# The only click path for a page. Resolve the element box, lift it to global
-# coords, move, ask the DOM what is under the pointer, press only on a match.
-if [ "$cmd" = press ]; then
-  port=""
-  sel=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --port) port="$2"; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) sel="$1"; shift ;;
-  esac; done
-  [ -n "$sel" ] || { usage; exit 1; }
+# ---------- target / tap: one namespace, observe -> act -> observe ----------
+# Handles: win:PATTERN, win:{uuid}, dom:PORT#SEL.
+# A tap always observes before and after: before, to prove the intended thing is
+# under the pointer; after, to report whether anything changed. It refuses
+# rather than pressing blind, and it names what it found instead.
 
+js_sel() { jq -Rn --arg s "$1" '$s'; }
+
+obs_dom() { # sel port
+  "$DIR/cdp" ${2:+--port "$2"} eval \
+    "(() => { const e = document.querySelector($(js_sel "$1")); return {u:location.href,t:document.title,a:document.activeElement?(document.activeElement.tagName+(document.activeElement.id?'#'+document.activeElement.id:'')):'',x:e?(e.textContent||'').trim().slice(0,300):null,n:document.body?document.body.innerText.length:0}; })()" \
+    2>/dev/null | jq -Sc . 2>/dev/null | sha256sum | cut -c1-16
+}
+
+obs_win() {
+  "$DIR/wm" list --json 2>/dev/null \
+    | jq -Sc '[.[]|{i:.id,c:.cap,x:.cx,y:.cy,w:.cw,h:.ch,m:.min}]' 2>/dev/null \
+    | sha256sum | cut -c1-16
+}
+
+changed_since() { # before after
+  if [ -z "$1" ] || [ -z "$2" ]; then printf 'unknown'
+  elif [ "$1" = "$2" ]; then printf 'false'
+  else printf 'true'; fi
+}
+
+tap_dom() { # port sel
+  local port=$1 sel=$2 rawbox box vx vy vw vh win wx wy cw chh gx gy qsel gate
+  local before after rc=0
   rawbox=$(mktemp); rawerr=$(mktemp)
   if ! "$DIR/cdp" ${port:+--port "$port"} box "$sel" --json >"$rawbox" 2>"$rawerr"; then
-    bmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$rawerr" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    local bmsg; bmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$rawerr" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
     rm -f "$rawbox" "$rawerr"
     envelope_err 3 no_match "${bmsg:-no element matching $sel}"
   fi
   rm -f "$rawerr"
-  box=$(envelope "dom box" "$rawbox")
-  rm -f "$rawbox"
-  vx=$(jq -r '.data.cx' <<< "$box")
-  vy=$(jq -r '.data.cy' <<< "$box")
-  vw=$(jq -r '.data.viewport.vw' <<< "$box")
-  vh=$(jq -r '.data.viewport.vh' <<< "$box")
+  box=$(envelope "dom box" "$rawbox"); rm -f "$rawbox"
+  vx=$(jq -r '.data.cx' <<< "$box"); vy=$(jq -r '.data.cy' <<< "$box")
+  vw=$(jq -r '.data.viewport.vw' <<< "$box"); vh=$(jq -r '.data.viewport.vh' <<< "$box")
 
-  win=$("$DIR/wm" active) || envelope_err 3 no_match "no active window to press into"
+  win=$("$DIR/wm" active) || envelope_err 3 no_match "no active window"
   wx=$(jq -r '.cx' <<< "$win"); wy=$(jq -r '.cy' <<< "$win")
   cw=$(jq -r '.cw' <<< "$win"); chh=$(jq -r '.ch' <<< "$win")
   [ -n "$wx" ] && [ -n "$cw" ] || envelope_err 3 no_match "active window has no client geometry"
-  [ "$cw" -gt 0 ] && [ "$chh" -gt 0 ] || envelope_err 3 no_match "active window has no client geometry"
-
-  gx=$(( wx + (cw - vw) + ${vx%.*} ))
-  gy=$(( wy + (chh - vh) + ${vy%.*} ))
+  gx=$(( wx + (cw - vw) + ${vx%.*} )); gy=$(( wy + (chh - vh) + ${vy%.*} ))
   qsel=$(printf '%q' "$sel")
   gate="$DIR/cdp${port:+ --port $port} hit ${vx%.*} ${vy%.*} --expect $qsel"
 
-  # never pass a literal 0: --json is a flag, not a value
-  pjs=()
-  [ "$JSON" = 1 ] && pjs+=(--json)
-
-  rc=0
-  errf=$(mktemp)
-  "$DIR/mouse" click at "$gx" "$gy" --confirm "$gate" "${pjs[@]}" 2>"$errf" || rc=$?
+  before=$(obs_dom "$sel" "$port")
+  "$DIR/mouse" click at "$gx" "$gy" --confirm "$gate" --json >/dev/null 2>"$rawerr" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    pmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$errf" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
-    rm -f "$errf"
+    local pmsg; pmsg=$(sed 's/\x1b\[[0-9;]*m//g' "$rawerr" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    rm -f "$rawerr"
     case "$rc" in
-      3) envelope_err 3 no_match "${pmsg:-the element under the pointer is not $sel}" ;;
+      3) envelope_err 3 no_match "${pmsg:-not on target}" ;;
       2) envelope_err 2 precondition "${pmsg:-pointer could not be placed}" ;;
       *) envelope_err 5 failed "${pmsg:-press failed (rc=$rc)}" ;;
     esac
   fi
-  rm -f "$errf"
-  [ "$JSON" = 1 ] || printf 'pressed %s at %s,%s\n' "$sel" "$gx" "$gy"
-  exit 0
-fi
+  rm -f "$rawerr"
+  sleep 0.12
+  after=$(obs_dom "$sel" "$port")
+  jq -cn --arg h "dom:${port}#${sel}" --argjson x "$gx" --argjson y "$gy" \
+         --arg ch "$(changed_since "$before" "$after")" \
+    '{ok:true,verb:"tap",data:{handle:$h,at:{x:$x,y:$y},changed:($ch=="true")}}'
+}
+
+tap_win() { # pattern-or-id
+  local pat=$1 geom gx gy hid before after cur under rc=0
+  if [[ "$pat" =~ ^\{.*\}$ ]]; then geom=$("$DIR/wm" geom --id "$pat")
+  else geom=$("$DIR/wm" geom "$pat"); fi || envelope_err 3 no_match "no window matching $pat"
+  hid=$(jq -r '.id' <<< "$geom")
+  gx=$(jq -r '.cx + (.cw/2|floor)' <<< "$geom")
+  gy=$(jq -r '.cy + (.ch/2|floor)' <<< "$geom")
+  before=$(obs_win)
+  "$DIR/wm" focus --id "$hid" >/dev/null 2>&1 || true
+  sleep 0.1
+  "$DIR/mouse" at "$gx" "$gy" >/dev/null 2>&1 || true
+  cur=$("$DIR/mouse" pos 2>/dev/null) || true
+  under=$("$DIR/wm" under 2>/dev/null | jq -r '.id' 2>/dev/null || echo "")
+  if [ "$under" != "$hid" ]; then
+    envelope_err 3 no_match "pointer at $cur is over $under, not $hid"
+  fi
+  "$DIR/mouse" click left --json >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || envelope_err 5 failed "press failed (rc=$rc)"
+  sleep 0.12
+  after=$(obs_win)
+  jq -cn --arg h "win:$hid" --argjson x "$gx" --argjson y "$gy" \
+         --arg ch "$(changed_since "$before" "$after")" \
+    '{ok:true,verb:"tap",data:{handle:$h,at:{x:$x,y:$y},changed:($ch=="true")}}'
+}
+
+case "$cmd" in
+  target)
+    pat=${1:-.}
+    if [ "$JSON" = 1 ]; then
+      { "$DIR/wm" list --json 2>/dev/null \
+          | jq -c --arg p "$pat" '.[] | select(((.cls // "")|test($p;"i")) or ((.cap // "")|test($p;"i")))
+              | {kind:"win",handle:("win:"+.id),text:(.cls+" — "+.cap),box:{x:.cx,y:.cy,w:.cw,h:.ch}}'
+        for e in $(state_data 2>/dev/null | jq -r '.endpoints[]' 2>/dev/null); do
+          jq -cn --arg p "${e%%:*}" --arg t "${e#*:}" \
+            '{kind:"dom",handle:("dom:"+$p),text:$t,box:null}'
+        done
+      } | jq -s '.'
+    else
+      "$DIR/wm" list "$pat" | while IFS=$'\t' read -r cls cap rest; do
+        printf 'win  %-40s %s — %s\n' "$(jq -r .id <<< "$( "$DIR/wm" geom "$cap" 2>/dev/null)" 2>/dev/null || echo ?)" "$cls" "$cap"
+      done
+      state_data 2>/dev/null | jq -r '.endpoints[]?' | sed 's/^/dom  /'
+    fi
+    exit 0
+    ;;
+  tap)
+    h=${1:-}; [ -n "$h" ] || envelope_err 1 usage "tap needs a handle: win:PAT / dom:PORT#SEL"
+    shift || true
+    case "$h" in
+      win:*) tap_win "${h#win:}" ;;
+      dom:*)
+        rest=${h#dom:}
+        case "$rest" in
+          *"#"*) port=${rest%%#*}; sel=${rest#*#} ;;
+          *) port=""; sel=$rest ;;
+        esac
+        [ -n "$sel" ] || envelope_err 1 usage "dom handle needs a selector: dom:PORT#SEL"
+        tap_dom "$port" "$sel"
+        ;;
+      *) envelope_err 1 usage "handle must be win:… or dom:…" ;;
+    esac
+    exit 0
+    ;;
+esac
 
 # ---------- dispatch ----------
 
