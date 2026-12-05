@@ -23,12 +23,13 @@ Every mutating `ofan` verb takes a pre-frame, performs exactly one controller ev
 - `pointer` is always fresh. Never derive it from a crop.
 - `box` is the union of every changed pixel in the attention monitor plus both pointer positions, padded 30 px. `diff` is that crop. `box` and `diff` are null when nothing changed.
 - Read the returned `diff` with your file-reading tool before the next action. It is the only proof the event landed. If the crop does not show the expected change, the action failed even when the verb returned `ok:true`.
+- The post-frame is the verification. Do not take a second screenshot after an action; that doubles the cost and proves nothing new.
 - `ofan` detects an OpenCode session and returns this envelope automatically. If you ever get plain text, add `--json`.
 - Never issue two mutating actions in one turn. One event, one observation.
 
 # Orient
 
-Start every task with `ofan state`. It gives the pointer, the attention monitor, the window under the pointer, the window count, the CDP endpoints, and the shot budget (`shots`/`cap`/`remaining`). If `remaining` is low or negative, run `ofan forget 50` before continuing.
+Start every task with `ofan state`. It gives the pointer, the attention monitor, the window under the pointer, the window count, the CDP endpoints, and the shot budget (`shots`/`cap`/`remaining`). If `remaining` is low or negative, run `ofan forget` to clear the ring, or `ofan forget KEEP` with KEEP below `cap`, before continuing.
 
 Structured interfaces first, pixels last:
 
@@ -44,7 +45,7 @@ ofan win focus PAT                 unminimize, activate, verify
 ofan dom tabs                      CDP page targets
 ofan dom text [--match S]          visible text of the tab (cheap, structured)
 ofan dom box SEL                   element rect: x,y top-left; cx,cy center
-ofan dom hit X Y --expect SEL      press oracle: what is at the point
+ofan dom hit X Y --expect SEL      press oracle at a viewport point
 ofan see [-m|-w|--active|--window PAT|--crop X,Y,W,H] [--cursor] [out.png]
 ```
 
@@ -80,12 +81,17 @@ ofan down|up [BTN]
 ofan move X Y | ofan at X Y       pointer only; no click
 ```
 
-Handles are `win:PAT`, `win:{uuid}`, `dom:PORT#SEL`. `tap` proves the handle is under the pointer before the press. A bare `click at` is refused unless `--confirm CMD` exits 0. Use an oracle that names the target, not a generic "it looks right":
+Handles are `win:PAT`, `win:{uuid}`, `dom:PORT#SEL`. `tap` proves the handle is under the pointer before the press. A bare `click at` is a guess: pass `--confirm CMD` with an oracle that names the target, not a generic "it looks right". The harness does not infer the oracle for you.
 
 ```text
-ofan click at 200 300 --confirm 'ofan dom hit 200 300 --expect #btn'
-ofan click at 200 300 --confirm 'ofan win under'
+# window-level: the point must be over the intended window
+ofan click at 200 300 --confirm 'ofan win under | jq -e ".data.cls == \"google-chrome\""'
+
+# DOM targets: tap converts the element box to global coordinates and gates it
+ofan tap dom:9222#button.submit
 ```
+
+`ofan dom hit` takes viewport coordinates, not global screen coordinates. Do not pass a global click point to it. If you must hand-roll a DOM oracle, subtract the window's client origin first.
 
 If the oracle fails, the click does not happen. Fix the target; never bypass the gate with `ofan down`/`ofan up`.
 
