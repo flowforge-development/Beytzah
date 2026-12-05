@@ -14,8 +14,10 @@
 # pointer. Returns only:
 #   {"ok":true,"verb":"move","data":{"monitor":{"name","w","h"},"pointer":{"x","y"},
 #    "box":"WxH+X+Y","diff":"path.png"}}
-# Frames include the pointer. A move returns a 360x360 window at the
-# destination, not a changed-pixel bbox - ambient motion dominates the bbox.
+# Frames include the pointer. Every action returns the union of all changed
+# pixels in the attention monitor plus both pointer positions, padded 30 px.
+# Ambient motion can inflate the crop; read it before believing it was you.
+# Agents and pipes get the envelope automatically; a terminal gets plain text.
 # Your own shell output changes the screen too; read the crop, do not assume.
 # Two outputs differ: DVI-D-1 0,30 1680x1050; HDMI-A-1 1680,0 1920x1080.
 # Coordinates are global; attention = pointer's monitor. No chords, no portal.
@@ -29,6 +31,9 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/beytzah"
 usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
 
 JSON=0
+# An agent gets the envelope without remembering a flag; so does a pipe.
+# A human terminal keeps the plain-text view. `--json` still forces it.
+if [ -n "${OPENCODE_SESSION_ID:-}" ] || [ ! -t 1 ]; then JSON=1; fi
 argv=()
 for a in "$@"; do
   case "$a" in

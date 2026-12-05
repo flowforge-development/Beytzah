@@ -829,3 +829,19 @@ at the final crop.
 Verified: the same move now reports 1573x736 and the crop shows a Dolphin window
 overlapping Chrome - real z-order change, not other-monitor noise.
 Status: fixed
+
+### F75 — agents got plain text, not the envelope, from `ofan move`
+The first live Bastar run called `ofan move 2400 400` without `--json`. It got
+bare `2400 400`, no `box`/`diff`, and the run looked like move had no evidence
+loop. The pre/post frames were taken (verification frames bypass the shot
+ledger), but the dispatcher only calls `annotate` when JSON is on, so the
+envelope and crop were discarded.
+Cause: `ofan` treated JSON as an opt-in flag even for agents, while AGENTS.md
+and the help promise every action returns the envelope. An agent that forgets
+the flag silently loses the evidence it is supposed to read.
+Fix: `ofan` now turns JSON on when `OPENCODE_SESSION_ID` is set or stdout is
+not a TTY. Agents and pipes get the envelope by default; a human terminal keeps
+plain text. `--json` still forces it.
+Verified: the same Bastar move returned
+`{"box":"770x550+1680+0","diff":"...-diff.png"}` and the agent read the crop.
+Status: fixed
