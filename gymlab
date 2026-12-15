@@ -15,6 +15,10 @@ HISTFILE=/dev/null
 HISTCONTROL=ignoredups
 
 GYMLAB_STATE="${GYMLAB_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/gymlab}"
+_GYMLAB_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+_GYMLAB_DIR="$(dirname "$_GYMLAB_SELF")"
+GYMLAB_DECAY_CMD="${GYMLAB_DECAY_CMD:-$(command -v decay || true)}"
+[ -n "$GYMLAB_DECAY_CMD" ] || GYMLAB_DECAY_CMD="$_GYMLAB_DIR/math/decay.py"
 
 if [ -t 1 ]; then
     B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[0m'
@@ -123,7 +127,6 @@ render_banner() {
 # ------------------------------------------------------------------
 # state + logging
 
-PASSED=0
 TASK_NO=0
 CURRENT=""
 TASK_NAME=""
@@ -151,45 +154,49 @@ log_attempt() {
         >> "$GYMLAB_STATE/$LAB_ID.tsv" 2>/dev/null || true
 }
 
-stats_row() {
-    local label=$1 p=$2 f=$3 n rate filled bar i
-    n=$((p + f))
-    [ "$n" -le 0 ] && n=1
-    rate=$((p * 100 / n))
-    filled=$(((p * 10 + n / 2) / n))
-    bar=""
-    for ((i = 0; i < 10; i++)); do
-        if [ "$i" -lt "$filled" ]; then bar+="#"; else bar+="."; fi
-    done
-    printf '  %-18s %5d pass %5d fail %4d%%  [%s]\n' "$label" "$p" "$f" "$rate" "$bar"
+decay_run() {
+    local decay_factor=${GYMLAB_DECAY:-0.9}
+    if [ -x "$GYMLAB_DECAY_CMD" ]; then
+        "$GYMLAB_DECAY_CMD" --decay "$decay_factor" "$@"
+    elif [ -f "$GYMLAB_DECAY_CMD" ]; then
+        python3 "$GYMLAB_DECAY_CMD" --decay "$decay_factor" "$@"
+    else
+        return 127
+    fi
+}
+
+ability_value() {
+    local log="$GYMLAB_STATE/$LAB_ID.tsv" value
+    if [ ! -f "$log" ]; then
+        printf '0.000'
+        return
+    fi
+    value=$(decay_run --gymlab --format value --channel "(all)" "$log" 2>/dev/null) || value="0.000"
+    [ -n "$value" ] || value="0.000"
+    printf '%s' "$value"
+}
+
+ability_display() {
+    local value sign
+    value=$(ability_value)
+    case "$value" in
+        -*) sign="" ;;
+        *) sign="+" ;;
+    esac
+    printf '%s%s' "$sign" "$value"
 }
 
 graph_render() {
     local file="$GYMLAB_STATE/$LAB_ID.tsv"
-    local tp=0 tf=0 tag p f
     if [ ! -f "$file" ]; then
         echo "No attempts logged yet for #${LAB_ID}."
         return 0
     fi
-    tp=$(awk -F'\t' '$3=="pass"{n++} END{print n+0}' "$file")
-    tf=$(awk -F'\t' '$3=="fail"{n++} END{print n+0}' "$file")
     echo "${B}Tag graph${R} ${DIM}${file}${R}"
-    stats_row "(all)" "$tp" "$tf"
-    while IFS=$'\t' read -r tag p f; do
-        [ -n "$tag" ] || continue
-        stats_row "#$tag" "$p" "$f"
-    done < <(awk -F'\t' '
-        NF >= 3 {
-            n = split($4, a, ",")
-            for (i = 1; i <= n; i++) if (a[i] != "") {
-                seen[a[i]] = 1
-                if ($3 == "pass") { p[a[i]]++ } else { f[a[i]]++ }
-            }
-        }
-        END {
-            for (t in seen) printf "%s\t%d\t%d\n", t, p[t]+0, f[t]+0
-        }
-    ' "$file" | sort)
+    if ! decay_run --gymlab --format text "$file"; then
+        echo "gymlab: decay tool unavailable: $GYMLAB_DECAY_CMD" >&2
+        return 2
+    fi
 }
 
 cmd_cheat() {
@@ -286,7 +293,7 @@ task_solution_current() {
 show_task() {
     local tagline="" t
     echo
-    echo "${DIM}Passed:${R} ${B}${PASSED}${R}   ${DIM}Task #${R}${B}${TASK_NO}${R}"
+    echo "${DIM}Ability:${R} ${B}$(ability_display)${R}   ${DIM}Task #${R}${B}${TASK_NO}${R}"
     for t in "${TAGS[@]}"; do tagline+="#${t} "; done
     echo
     echo "${CY}${B}◆ ${TASK_NO}. ${TASK_NAME}${R}${tagline:+  ${DIM}${tagline% }${R}}"
@@ -328,7 +335,6 @@ handle_input() {
         rc=$?
     fi
     if [ "$rc" -eq 0 ]; then
-        PASSED=$((PASSED + 1))
         log_attempt pass
         echo
         echo "${GR}Passed.${R}"
@@ -339,6 +345,7 @@ handle_input() {
         log_attempt fail
         echo
         echo "${YE}Not yet — ${msg}.${R}"
+        echo "${DIM}Ability:${R} ${B}$(ability_display)${R}"
     fi
 }
 

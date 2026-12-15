@@ -155,11 +155,15 @@ stats help quit q exit`). `args` is everything after the first word.
 | `task` | reprint the current task |
 | `reset` | run `lab_prepare` + the current task's setup again |
 | `solve` | print the solution and move on; **not** counted as passed |
-| `graph` / `stats` | pass/fail rates by `#tag` |
+| `graph` / `stats` | decayed ability offset by `#tag`, with raw pass/fail history |
 | `help` | built-in + custom command list |
 | `quit` | leave |
 
-No ranks, points, or streaks. The only score is `Passed: N`.
+No ranks, points, or streaks. The score is an **ability offset** computed by
+`math/decay.py` (a leaky integrator / exponential decay accumulator) from the
+append-only pass/fail log — not a raw pass counter. Old events stay in the log;
+the displayed offset decays as new events arrive. Set `GYMLAB_DECAY` (default
+`0.9`) to change the per-event decay factor.
 
 ---
 
@@ -181,16 +185,23 @@ $GYMLAB_STATE/<LAB_ID>.tsv
 
 Columns: `timestamp`, `task`, `pass|fail`, `tag1,tag2,...`.
 
-`graph` reads that log and prints rates per tag:
+`graph` replays that log through `decay` and prints the decayed ability
+offset per channel, with the decayed weights and raw pass/fail counts:
 
 ```
-  (all)                  8 pass     3 fail   73%  [#######...]
-  #write                 5 pass     1 fail   83%  [########..]
-  #op                    3 pass     1 fail   75%  [########..]
+decay 0.900 · events 11
+  channel  offset  w_pass  w_fail  raw p/f
+  (all)    +1.234  3.456   2.222   8/3
+  #write   +2.100  2.100   0.000   5/0
+  #op      +0.910  1.810   0.900   3/1
 ```
 
-Offline: `gymlab LAB_FILE --graph`. The TSV is plain text for any external
-graph reader.
+`offset` can be positive or negative; old mass is multiplied down each event
+(a larger balance loses more in absolute terms), per channel. The log itself
+is never rewritten.
+
+Offline: `gymlab LAB_FILE --graph` or `decay --gymlab <log.tsv>`. The TSV is
+plain text for any external graph reader; see `math/decay.md`.
 
 ---
 

@@ -14,6 +14,7 @@ The name is Hebrew for *egg* — the box where we keep the good parts.
 ## Layout
 
 - repo root — the core, shared pieces (the table below)
+- `math/` — pure math/logic setups you can point any system at (`decay`)
 - `Ben/` — Ben's personal components
 - `Damian/` — Damian's personal components
 
@@ -45,7 +46,8 @@ addcmd foo.py
 | `status` | `status.sh` | universal prober: files (size/growth/age), dirs, processes (name or pid), systemd units, URLs, sqlite row counts, or any shell probe; watch mode `-w`, JSON `-j`, quiet `-q` |
 | `nosleep` | `nosleep.sh` | holds `systemd-inhibit` (sleep + idle + lid) so long jobs finish; `start`/`status`/`stop` |
 | `scribe` | `scribe` | dark-mode UI for bulk human-in-the-loop work (tagging, verifying, rating): one JSON recipe lists the controls (buttons, sliders, text fields) and the items (text, images, audio, video, tables); answers are written back into the recipe. See [`scribe.md`](scribe.md) |
-| `gymlab` | `gymlab` | pluggable arcade test harness: a lab is a bash file with tasks, hints, solutions, a test engine, and tag bags; `gymlab` supplies the ASCII banner, `cheat/hint/task/reset/solve/graph`, pass tracking, and `#tag` pass/fail logs. See [`gymlab.md`](gymlab.md) |
+| `gymlab` | `gymlab` | pluggable arcade test harness: a lab is a bash file with tasks, hints, solutions, a test engine, and tag bags; `gymlab` supplies the ASCII banner, `cheat/hint/task/reset/solve/graph`, and decayed ability tracking. See [`gymlab.md`](gymlab.md) |
+| `decay` | `math/decay.py` | exponential decay accumulator / leaky integrator: replay an event log into per-channel pass/fail weights and a signed ability offset; old raw events stay recorded, larger balances decay harder, per-channel λ. Used by gymlab. See [`math/decay.md`](math/decay.md) |
 
 ## Ophanim — the desktop body
 
