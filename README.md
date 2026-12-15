@@ -44,6 +44,8 @@ addcmd foo.py
 | `addcmd` | `addcmd.sh` | installs ANY script (`.sh` `.py` `.rb` …) onto the `PATH` as its simple name; `-c` copies, `-r` removes, `-l` lists, `-h` helps |
 | `status` | `status.sh` | universal prober: files (size/growth/age), dirs, processes (name or pid), systemd units, URLs, sqlite row counts, or any shell probe; watch mode `-w`, JSON `-j`, quiet `-q` |
 | `nosleep` | `nosleep.sh` | holds `systemd-inhibit` (sleep + idle + lid) so long jobs finish; `start`/`status`/`stop` |
+| `scribe` | `scribe` | dark-mode UI for bulk human-in-the-loop work (tagging, verifying, rating): one JSON recipe lists the controls (buttons, sliders, text fields) and the items (text, images, audio, video, tables); answers are written back into the recipe. See [`scribe.md`](scribe.md) |
+| `gymlab` | `gymlab` | pluggable arcade test harness: a lab is a bash file with tasks, hints, solutions, a test engine, and tag bags; `gymlab` supplies the ASCII banner, `cheat/hint/task/reset/solve/graph`, pass tracking, and `#tag` pass/fail logs. See [`gymlab.md`](gymlab.md) |
 
 ## Ophanim — the desktop body
 

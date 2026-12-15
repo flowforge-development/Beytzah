@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+# gymlab — pluggable arcade test harness.
+#
+#   gymlab LAB_FILE [--selftest|--list|--cheat|--graph|--help]
+#
+# A lab is a bash file that defines:
+#   LAB_ID, LAB_NAME, LAB_TASKS=(...)
+#   task_<id>_setup / _prompt / _hint / _solution
+#   lab_handle_input LINE   (return 0 pass, nonzero fail; set CHECK_MSG)
+#   optional: LAB_TAGLINE, LAB_CHEAT, LAB_CUSTOM_COMMANDS=(...),
+#             lab_cmd_<name>, lab_task_name, lab_init, lab_selftest
+set -u
+set -o history
+HISTFILE=/dev/null
+HISTCONTROL=ignoredups
+
+GYMLAB_STATE="${GYMLAB_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/gymlab}"
+
+if [ -t 1 ]; then
+    B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[0m'
+    CY=$'\033[36m'; GR=$'\033[32m'; YE=$'\033[33m'; RD=$'\033[31m'
+    MG=$'\033[35m'
+else
+    B=; DIM=; R=; CY=; GR=; YE=; RD=; MG=
+fi
+
+usage() {
+    cat <<'EOF'
+gymlab — pluggable arcade test harness.
+
+  gymlab LAB_FILE                 run a lab
+  gymlab LAB_FILE --selftest      run the lab's own self-test
+  gymlab LAB_FILE --list          list tasks
+  gymlab LAB_FILE --cheat         print the lab's cheat sheet
+  gymlab LAB_FILE --graph         pass/fail graph by #tag
+  gymlab LAB_FILE --help          lab controls
+  gymlab --help                   this help
+
+Every lab gets: cheat, hint, task, reset, solve, graph, help, quit,
+                         plus whatever custom commands the lab registers.
+
+State log: ${GYMLAB_STATE:-$HOME/.local/state/gymlab}/<LAB_ID>.tsv
+Lab authoring guide: gymlab.md in the Beytzah repo.
+EOF
+}
+
+die() {
+    echo "gymlab: $*" >&2
+    exit 2
+}
+
+# ------------------------------------------------------------------
+# ASCII arcade lettering (5x5, pure ASCII)
+
+glyph() {
+    case "$1" in
+        A) printf '%s' ' ### |#   #|#####|#   #|#   #' ;;
+        B) printf '%s' '#### |#   #|#### |#   #|#### ' ;;
+        C) printf '%s' ' ####|#    |#    |#    | ####' ;;
+        D) printf '%s' '#### |#   #|#   #|#   #|#### ' ;;
+        E) printf '%s' '#####|#    |#### |#    |#####' ;;
+        F) printf '%s' '#####|#    |#### |#    |#    ' ;;
+        G) printf '%s' ' ####|#    |#  ##|#   #| ### ' ;;
+        H) printf '%s' '#   #|#   #|#####|#   #|#   #' ;;
+        I) printf '%s' '#####|  #  |  #  |  #  |#####' ;;
+        J) printf '%s' '  ###|    #|    #|#   #| ### ' ;;
+        K) printf '%s' '#   #|#  # |###  |#  # |#   #' ;;
+        L) printf '%s' '#    |#    |#    |#    |#####' ;;
+        M) printf '%s' '#   #|## ##|# # #|#   #|#   #' ;;
+        N) printf '%s' '#   #|##  #|# # #|#  ##|#   #' ;;
+        O) printf '%s' ' ### |#   #|#   #|#   #| ### ' ;;
+        P) printf '%s' '#### |#   #|#### |#    |#    ' ;;
+        Q) printf '%s' ' ### |#   #|#   #|#  # | ## #' ;;
+        R) printf '%s' '#### |#   #|#### |#  # |#   #' ;;
+        S) printf '%s' ' ####|#    | ### |    #|#### ' ;;
+        T) printf '%s' '#####|  #  |  #  |  #  |  #  ' ;;
+        U) printf '%s' '#   #|#   #|#   #|#   #| ### ' ;;
+        V) printf '%s' '#   #|#   #|#   #| # # |  #  ' ;;
+        W) printf '%s' '#   #|#   #|# # #|## ##|#   #' ;;
+        X) printf '%s' '#   #| # # |  #  | # # |#   #' ;;
+        Y) printf '%s' '#   #| # # |  #  |  #  |  #  ' ;;
+        Z) printf '%s' '#####|    #|   # |  #  |#####' ;;
+        0) printf '%s' ' ### |#   #|#   #|#   #| ### ' ;;
+        1) printf '%s' '  #  | ##  |  #  |  #  |#####' ;;
+        2) printf '%s' ' ### |#   #|   # |  #  |#####' ;;
+        3) printf '%s' '#### |    #| ### |    #|#### ' ;;
+        4) printf '%s' '#   #|#   #|#####|    #|    #' ;;
+        5) printf '%s' '#####|#    |#### |    #|#### ' ;;
+        6) printf '%s' ' ### |#    |#### |#   #| ### ' ;;
+        7) printf '%s' '#####|    #|   # |  #  |  #  ' ;;
+        8) printf '%s' ' ### |#   #| ### |#   #| ### ' ;;
+        9) printf '%s' ' ### |#   #| ####|    #| ### ' ;;
+        '-') printf '%s' '     |     |#####|     |     ' ;;
+        '_') printf '%s' '     |     |     |     |#####' ;;
+        *)   printf '%s' '     |     |     |     |     ' ;;
+    esac
+}
+
+render_banner() {
+    local name i ch g r
+    local -a out=("" "" "" "" "")
+    local -a rows
+    name=$(printf '%s' "${LAB_NAME:-GYMLAB}" | tr '[:lower:]' '[:upper:]')
+    for ((i = 0; i < ${#name}; i++)); do
+        ch=${name:i:1}
+        g=$(glyph "$ch")
+        IFS='|' read -r -a rows <<< "$g"
+        for r in 0 1 2 3 4; do
+            out[$r]+="${rows[$r]:-     } "
+        done
+    done
+    echo
+    for r in 0 1 2 3 4; do
+        printf '%s%s%s\n' "${CY}${B}" "${out[$r]}" "${R}"
+    done
+    echo
+    if [ -n "${LAB_TAGLINE:-}" ]; then
+        echo "      ${DIM}${LAB_TAGLINE}${R}"
+        echo
+    fi
+}
+
+# ------------------------------------------------------------------
+# state + logging
+
+PASSED=0
+TASK_NO=0
+CURRENT=""
+TASK_NAME=""
+LAST_TASK=""
+CHECK_MSG=""
+LAB_TASKS=()
+LAB_CUSTOM_COMMANDS=()
+TAGS=()
+LAB_FILE=""
+LAB_DIR=""
+LAB_ID=""
+LAB_NAME=""
+LAB_TAGLINE=""
+LAB_PROMPT=""
+LAB_CHEAT=""
+
+log_attempt() {
+    local result=$1 csv=""
+    [ -n "${LAB_ID:-}" ] || return 0
+    mkdir -p "$GYMLAB_STATE" 2>/dev/null || return 0
+    if [ "${#TAGS[@]}" -gt 0 ]; then
+        csv=$(IFS=,; printf '%s' "${TAGS[*]}")
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$CURRENT" "$result" "$csv" \
+        >> "$GYMLAB_STATE/$LAB_ID.tsv" 2>/dev/null || true
+}
+
+stats_row() {
+    local label=$1 p=$2 f=$3 n rate filled bar i
+    n=$((p + f))
+    [ "$n" -le 0 ] && n=1
+    rate=$((p * 100 / n))
+    filled=$(((p * 10 + n / 2) / n))
+    bar=""
+    for ((i = 0; i < 10; i++)); do
+        if [ "$i" -lt "$filled" ]; then bar+="#"; else bar+="."; fi
+    done
+    printf '  %-18s %5d pass %5d fail %4d%%  [%s]\n' "$label" "$p" "$f" "$rate" "$bar"
+}
+
+graph_render() {
+    local file="$GYMLAB_STATE/$LAB_ID.tsv"
+    local tp=0 tf=0 tag p f
+    if [ ! -f "$file" ]; then
+        echo "No attempts logged yet for #${LAB_ID}."
+        return 0
+    fi
+    tp=$(awk -F'\t' '$3=="pass"{n++} END{print n+0}' "$file")
+    tf=$(awk -F'\t' '$3=="fail"{n++} END{print n+0}' "$file")
+    echo "${B}Tag graph${R} ${DIM}${file}${R}"
+    stats_row "(all)" "$tp" "$tf"
+    while IFS=$'\t' read -r tag p f; do
+        [ -n "$tag" ] || continue
+        stats_row "#$tag" "$p" "$f"
+    done < <(awk -F'\t' '
+        NF >= 3 {
+            n = split($4, a, ",")
+            for (i = 1; i <= n; i++) if (a[i] != "") {
+                seen[a[i]] = 1
+                if ($3 == "pass") { p[a[i]]++ } else { f[a[i]]++ }
+            }
+        }
+        END {
+            for (t in seen) printf "%s\t%d\t%d\n", t, p[t]+0, f[t]+0
+        }
+    ' "$file" | sort)
+}
+
+cmd_cheat() {
+    if [ -n "${LAB_CHEAT:-}" ] && [ -f "$LAB_CHEAT" ]; then
+        cat "$LAB_CHEAT"
+    else
+        echo "No cheat sheet at ${LAB_CHEAT:-$LAB_DIR/CHEATSHEET.md}."
+    fi
+}
+
+# ------------------------------------------------------------------
+# lab loading + validation
+
+load_lab() {
+    local f=$1 id hook
+    [ -f "$f" ] || die "lab not found: $f"
+    LAB_FILE=$(readlink -f "$f" 2>/dev/null || printf '%s' "$f")
+    LAB_DIR=$(dirname "$LAB_FILE")
+    LAB_CHEAT="$LAB_DIR/CHEATSHEET.md"
+    LAB_TASKS=()
+    LAB_CUSTOM_COMMANDS=()
+    TAGS=()
+    # shellcheck disable=SC1090
+    source "$LAB_FILE"
+    [ -n "${LAB_ID:-}" ] || die "lab must set LAB_ID"
+    case "$LAB_ID" in
+        *[!A-Za-z0-9._-]*) die "LAB_ID must be a slug (A-Za-z0-9._-): $LAB_ID" ;;
+    esac
+    [ -n "${LAB_NAME:-}" ] || die "lab must set LAB_NAME"
+    [ "${#LAB_TASKS[@]}" -gt 0 ] || die "lab must set LAB_TASKS"
+    for id in "${LAB_TASKS[@]}"; do
+        declare -F "task_${id}_setup" >/dev/null ||
+            die "missing hook task_${id}_setup"
+    done
+    if ! declare -F lab_handle_input >/dev/null; then
+        for id in "${LAB_TASKS[@]}"; do
+            declare -F "task_${id}_check" >/dev/null ||
+                die "define lab_handle_input or task_${id}_check"
+        done
+    fi
+    for id in "${LAB_CUSTOM_COMMANDS[@]}"; do
+        case "$id" in
+            cheat|hint|task|reset|solve|graph|stats|help|quit|q|exit)
+                die "custom command collides with built-in: $id" ;;
+        esac
+        declare -F "lab_cmd_${id}" >/dev/null ||
+            die "custom command '$id' needs lab_cmd_${id}()"
+    done
+}
+
+# ------------------------------------------------------------------
+# task lifecycle
+
+prepare_current() {
+    local t
+    if declare -F lab_prepare >/dev/null; then lab_prepare; fi
+    TAGS=()
+    CHECK_MSG=""
+    TASK_NAME="$CURRENT"
+    "task_${CURRENT}_setup"
+    if [ "${#TAGS[@]}" -eq 0 ] && declare -F lab_task_tags >/dev/null; then
+        # shellcheck disable=SC2207
+        TAGS=( $(lab_task_tags "$CURRENT") )
+    fi
+    if declare -F lab_task_name >/dev/null; then
+        TASK_NAME=$(lab_task_name "$CURRENT")
+    fi
+}
+
+task_prompt_current() {
+    if declare -F "task_${CURRENT}_prompt" >/dev/null; then
+        "task_${CURRENT}_prompt"
+    else
+        printf '%s\n' "${T_PROMPT:-}"
+    fi
+}
+
+task_hint_current() {
+    if declare -F "task_${CURRENT}_hint" >/dev/null; then
+        "task_${CURRENT}_hint"
+    else
+        printf '%s\n' "${T_HINT:-}"
+    fi
+}
+
+task_solution_current() {
+    if declare -F "task_${CURRENT}_solution" >/dev/null; then
+        "task_${CURRENT}_solution"
+    else
+        printf '%s\n' "${T_SOLUTION:-}"
+    fi
+}
+
+show_task() {
+    local tagline="" t
+    echo
+    echo "${DIM}Passed:${R} ${B}${PASSED}${R}   ${DIM}Task #${R}${B}${TASK_NO}${R}"
+    for t in "${TAGS[@]}"; do tagline+="#${t} "; done
+    echo
+    echo "${CY}${B}◆ ${TASK_NO}. ${TASK_NAME}${R}${tagline:+  ${DIM}${tagline% }${R}}"
+    echo
+    task_prompt_current
+    echo
+    echo "${DIM}cheat · hint · task · reset · solve · graph · help · quit${R}"
+}
+
+start_task() {
+    local next
+    if [ -n "${GYMLAB_TASK:-}" ]; then
+        next=$GYMLAB_TASK
+    else
+        next=${LAB_TASKS[RANDOM % ${#LAB_TASKS[@]}]}
+        while [ "$next" = "$LAST_TASK" ] && [ "${#LAB_TASKS[@]}" -gt 1 ]; do
+            next=${LAB_TASKS[RANDOM % ${#LAB_TASKS[@]}]}
+        done
+    fi
+    case " ${LAB_TASKS[*]} " in
+        *" $next "*) ;;
+        *) die "unknown task '$next' (try --list)" ;;
+    esac
+    LAST_TASK=$next
+    CURRENT=$next
+    TASK_NO=$((TASK_NO + 1))
+    prepare_current
+    show_task
+}
+
+handle_input() {
+    local line=$1 rc
+    CHECK_MSG=""
+    if declare -F lab_handle_input >/dev/null; then
+        lab_handle_input "$line"
+        rc=$?
+    else
+        "task_${CURRENT}_check"
+        rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        PASSED=$((PASSED + 1))
+        log_attempt pass
+        echo
+        echo "${GR}Passed.${R}"
+        start_task
+    else
+        local msg=${CHECK_MSG:-check failed}
+        msg=${msg%.}
+        log_attempt fail
+        echo
+        echo "${YE}Not yet — ${msg}.${R}"
+    fi
+}
+
+is_custom_cmd() {
+    local c
+    for c in "${LAB_CUSTOM_COMMANDS[@]}"; do
+        [ "$1" = "$c" ] && return 0
+    done
+    return 1
+}
+
+help_gym() {
+    local c
+    cat <<EOF
+${B}${LAB_NAME} controls${R}
+
+  ${B}cheat${R}    the cheat sheet
+  ${B}hint${R}     a nudge
+  ${B}task${R}     reprint the current task
+  ${B}reset${R}    rebuild the current task
+  ${B}solve${R}    show the solution and move on (not counted as passed)
+  ${B}graph${R}    pass/fail rates by #tag
+  ${B}help${R}     this list
+  ${B}quit${R}     leave
+EOF
+    if [ "${#LAB_CUSTOM_COMMANDS[@]}" -gt 0 ]; then
+        echo
+        echo "${B}Lab commands${R}"
+        for c in "${LAB_CUSTOM_COMMANDS[@]}"; do
+            echo "  ${B}${c}${R}"
+        done
+    fi
+    echo
+    echo "${DIM}Anything else is passed to the lab's test engine.${R}"
+}
+
+main_loop() {
+    local line word args prompt
+    if [ -n "${LAB_PROMPT:-}" ]; then
+        prompt="${MG}${LAB_PROMPT}${R} "
+    else
+        prompt="${MG}>${R} "
+    fi
+    while :; do
+        printf '\n'
+        if [ -t 0 ]; then
+            IFS= read -e -r -p "$prompt" line || exit 0
+        else
+            printf '%s' "$prompt"
+            IFS= read -r line || exit 0
+        fi
+        history -s "$line" 2>/dev/null || true
+        case "$line" in
+            "") continue ;;
+            quit|q|exit) exit 0 ;;
+            help|h|\?) help_gym; continue ;;
+            cheat|cheatsheet|cheat-sheet) cmd_cheat; continue ;;
+            task|question|prompt) show_task; continue ;;
+            reset) prepare_current; show_task; continue ;;
+            hint) task_hint_current; continue ;;
+            solve|solution|sol)
+                echo
+                echo "Solution: $(task_solution_current)"
+                echo "${DIM}Not counted as passed.${R}"
+                start_task
+                continue ;;
+            graph|stats|tag-graph) graph_render; continue ;;
+            *)
+                word=${line%% *}
+                if is_custom_cmd "$word"; then
+                    args=${line#"$word"}
+                    args=${args# }
+                    "lab_cmd_${word}" "$args"
+                    continue
+                fi
+                handle_input "$line" ;;
+        esac
+    done
+}
+
+list_tasks() {
+    local id name
+    for id in "${LAB_TASKS[@]}"; do
+        if declare -F lab_task_name >/dev/null; then
+            name=$(lab_task_name "$id")
+        else
+            name=$id
+        fi
+        printf '%-14s %s\n' "$id" "$name"
+    done
+}
+
+# ------------------------------------------------------------------
+# entry
+
+if [ $# -eq 0 ]; then
+    usage
+    exit 2
+fi
+case "$1" in
+    -h|--help) usage; exit 0 ;;
+esac
+
+LAB_FILE_ARG=$1
+shift
+load_lab "$LAB_FILE_ARG"
+
+case "${1:-}" in
+    --selftest|selftest)
+        if declare -F lab_selftest >/dev/null; then
+            lab_selftest
+            exit $?
+        fi
+        die "lab '$LAB_ID' has no lab_selftest()"
+        ;;
+    --list)
+        list_tasks
+        exit 0
+        ;;
+    --cheat)
+        cmd_cheat
+        exit 0
+        ;;
+    --graph|--stats)
+        graph_render
+        exit 0
+        ;;
+    --help|-h)
+        render_banner
+        help_gym
+        exit 0
+        ;;
+    "")
+        if declare -F lab_init >/dev/null; then lab_init; fi
+        render_banner
+        start_task
+        main_loop
+        ;;
+    *)
+        die "unknown option: $1"
+        ;;
+esac
