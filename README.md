@@ -48,6 +48,7 @@ addcmd foo.py
 | `scribe` | `scribe` | dark-mode UI for bulk human-in-the-loop work (tagging, verifying, rating): one JSON recipe lists the controls (buttons, sliders, text fields) and the items (text, images, audio, video, tables); answers are written back into the recipe. See [`scribe.md`](scribe.md) |
 | `gymlab` | `gymlab` | pluggable arcade test harness: a lab is a bash file with tasks, hints, solutions, a test engine, and tag bags; `gymlab` supplies the ASCII banner, `cheat/hint/task/reset/solve/graph`, and decayed ability tracking. See [`gymlab.md`](gymlab.md) |
 | `decay` | `math/decay.py` | exponential decay accumulator / leaky integrator: replay an event log into per-channel pass/fail weights and a signed ability offset; old raw events stay recorded, larger balances decay harder, per-channel λ. Used by gymlab. See [`math/decay.md`](math/decay.md) |
+| `reaper` | `reaper` | config-driven window rule log + open/close rules: plug any DE/system in with a `window_probe` command and per-rule `running`/`open`/`close` shell commands; log refreshes every 60 days (configurable). See [`reaper.md`](reaper.md) |
 
 ## Ophanim — the desktop body
 

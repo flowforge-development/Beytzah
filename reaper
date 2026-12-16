@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""reaper — close or open applications from a window rule log + rules.
+
+Config-driven. The engine knows nothing about your desktop: point
+`window_probe` at any command that prints windows, and give rules shell
+commands to check/open/close what you need.
+
+Config (default ~/.config/reaper/config.json, or -c PATH):
+
+{
+  "log": {
+    "path": "~/.local/state/reaper/window.log",
+    "state": "~/.local/state/reaper/state.json",
+    "refresh_days": 60,
+    "refresh_mode": "rotate"
+  },
+  "window_probe": "command printing JSON, JSONL, or TSV windows",
+  "rules": [
+    {
+      "name": "equibop-cull",
+      "action": "close",
+      "match": {"class": "^equibop$"},
+      "grace_seconds": 3600,
+      "cooldown_seconds": 0,
+      "running": "exit 0 if app is running",
+      "close": "command to close the app"
+    },
+    {
+      "name": "keep-notes-open",
+      "action": "open",
+      "match": {"class": "^obsidian$"},
+      "grace_seconds": 120,
+      "cooldown_seconds": 300,
+      "running": "exit 0 if app is running",
+      "open": "command to launch the app"
+    }
+  ]
+}
+
+Normalized window object: {"class": "...", "title": "...", "id": "...",
+"app": "..."}. Probe output may be a JSON array, one JSON object per line,
+or tab-separated lines (class<TAB>title[<TAB>id[<TAB>app]]). `cls`/`cap`
+are accepted as aliases for class/title.
+
+Rule actions:
+  close  if the app is running and no matching window has been logged for
+         grace_seconds, run `close`.
+  open   if the app/window is absent for grace_seconds, run `open`.
+
+The window rule log is append-only JSONL and refreshes every
+log.refresh_days (default 60 = two months), rotated to .1 or truncated.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+DEFAULT_CONFIG = Path(os.environ.get("REAPER_CONFIG", "~/.config/reaper/config.json")).expanduser()
+
+
+def now_iso(ts=None):
+    ts = time.time() if ts is None else ts
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def expand(path):
+    return Path(os.path.expanduser(str(path)))
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def append_jsonl(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def run_shell(command, timeout=15):
+    try:
+        return subprocess.run(
+            ["bash", "-c", command],
+            capture_output=True, text=True, timeout=timeout,
+            env=os.environ.copy(),
+        )
+    except subprocess.TimeoutExpired:
+        class Timeout:
+            returncode = 124
+            stdout = ""
+            stderr = "timeout"
+        return Timeout()
+    except Exception as exc:  # noqa: BLE001
+        class Failed:
+            returncode = 127
+            stdout = ""
+            stderr = str(exc)
+        return Failed()
+
+
+def normalize_windows(raw):
+    text = (raw or "").strip()
+    if not text:
+        return []
+    data = None
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = None
+    if data is not None:
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            data = data["data"]
+        elif isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = [data["data"]]
+        elif isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            data = []
+        windows = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            cls = item.get("class", item.get("cls", item.get("window_class", "")))
+            title = item.get("title", item.get("cap", item.get("caption", "")))
+            wid = item.get("id", item.get("window_id", ""))
+            app = item.get("app", item.get("process", item.get("cmd", "")))
+            windows.append({
+                "class": str(cls or ""),
+                "title": str(title or ""),
+                "id": str(wid or ""),
+                "app": str(app or ""),
+            })
+        return windows
+    # JSONL
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if all(ln.lstrip().startswith("{") for ln in lines):
+        windows = []
+        for ln in lines:
+            try:
+                item = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(item, dict) and isinstance(item.get("data"), dict):
+                item = item["data"]
+            if not isinstance(item, dict):
+                continue
+            cls = item.get("class", item.get("cls", item.get("window_class", "")))
+            title = item.get("title", item.get("cap", item.get("caption", "")))
+            wid = item.get("id", item.get("window_id", ""))
+            app = item.get("app", item.get("process", item.get("cmd", "")))
+            windows.append({
+                "class": str(cls or ""),
+                "title": str(title or ""),
+                "id": str(wid or ""),
+                "app": str(app or ""),
+            })
+        return windows
+    # TSV fallback: class<TAB>title[<TAB>id[<TAB>app]]
+    windows = []
+    for ln in lines:
+        parts = ln.split("\t")
+        if not parts:
+            continue
+        cls = parts[0].strip()
+        title = parts[1].strip() if len(parts) > 1 else ""
+        wid = parts[2].strip() if len(parts) > 2 else ""
+        app = parts[3].strip() if len(parts) > 3 else ""
+        if cls:
+            windows.append({"class": cls, "title": title, "id": wid, "app": app})
+    return windows
+
+
+def match_window(win, match):
+    if not match:
+        return False
+    for field, pattern in match.items():
+        value = str(win.get(field, ""))
+        if re.search(str(pattern), value, re.I) is None:
+            return False
+    return True
+
+
+def load_config(path):
+    cfg = read_json(path, None)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"config not found or not JSON: {path}")
+    logger = cfg.get("log") or {}
+    if not logger.get("path"):
+        logger["path"] = "~/.local/state/reaper/window.log"
+    if not logger.get("state"):
+        logger["state"] = "~/.local/state/reaper/state.json"
+    logger.setdefault("refresh_days", 60)
+    logger.setdefault("refresh_mode", "rotate")
+    cfg["log"] = logger
+    if not cfg.get("window_probe"):
+        raise ValueError("config needs window_probe command")
+    rules = cfg.get("rules")
+    if not isinstance(rules, list):
+        raise ValueError("config needs rules array")
+    names = set()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("rule must be an object")
+        name = rule.get("name")
+        if not name or name in names:
+            raise ValueError(f"rule needs unique name: {name!r}")
+        names.add(name)
+        action = rule.get("action")
+        if action not in ("open", "close"):
+            raise ValueError(f"rule {name}: action must be open or close")
+        if action == "close" and not rule.get("close"):
+            raise ValueError(f"rule {name}: close rule needs close command")
+        if action == "open" and not rule.get("open"):
+            raise ValueError(f"rule {name}: open rule needs open command")
+    return cfg
+
+
+def probe_windows(cfg):
+    res = run_shell(cfg["window_probe"], timeout=15)
+    if res.returncode != 0:
+        return [], False, (res.stderr or res.stdout or f"probe rc={res.returncode}").strip()
+    return normalize_windows(res.stdout), True, ""
+
+
+def refresh_log_if_due(log_path, state, logger, now):
+    refresh_days = float(logger.get("refresh_days", 60))
+    last = state.get("last_refresh")
+    if last is None:
+        state["last_refresh"] = now
+        return False
+    if now - float(last) < refresh_days * 86400:
+        return False
+    log_path = Path(log_path)
+    refreshed = False
+    if log_path.exists():
+        mode = str(logger.get("refresh_mode", "rotate")).lower()
+        if mode == "truncate":
+            try:
+                log_path.unlink()
+            except Exception:
+                pass
+        else:
+            old = Path(str(log_path) + ".1")
+            try:
+                os.replace(log_path, old)
+            except Exception:
+                pass
+        refreshed = True
+    state["last_refresh"] = now
+    return refreshed
+
+
+def evaluate(cfg, state, dry_run=False, verbose=False):
+    now = time.time()
+    logger = cfg["log"]
+    log_path = expand(logger["path"])
+    state_path = expand(logger["state"])
+    refreshed = False
+    if not dry_run:
+        refreshed = refresh_log_if_due(log_path, state, logger, now)
+
+    windows, ok, err = probe_windows(cfg)
+    result = {
+        "ts": now,
+        "iso": now_iso(now),
+        "probe_ok": ok,
+        "error": err or None,
+        "windows": len(windows),
+        "log_refreshed": refreshed,
+        "rules": {},
+    }
+    if not ok:
+        if not dry_run:
+            append_jsonl(log_path, {
+                "ts": now, "iso": now_iso(now), "event": "probe_error",
+                "error": err, "windows": [],
+            })
+            write_json(state_path, state)
+        return result
+
+    rules_state = state.setdefault("rules", {})
+    for rule in cfg["rules"]:
+        name = rule["name"]
+        if rule.get("enabled", True) is False:
+            continue
+        action = rule["action"]
+        grace = float(rule.get("grace_seconds", 3600 if action == "close" else 120))
+        cooldown = float(rule.get("cooldown_seconds", 0 if action == "close" else 300))
+        match = rule.get("match") or {}
+        seen_now = bool(windows) and any(match_window(w, match) for w in windows)
+        present = None
+        running_ok = None
+        if rule.get("running"):
+            r = run_shell(rule["running"], timeout=10)
+            running_ok = (r.returncode == 0)
+        rs = rules_state.setdefault(name, {})
+        do_action = None
+        age = None
+
+        if action == "close":
+            present = running_ok if running_ok is not None else True
+            if present:
+                if seen_now:
+                    rs["last_seen"] = now
+                if rs.get("present_since") is None:
+                    rs["present_since"] = now
+                if rs.get("last_seen") is None:
+                    rs["last_seen"] = rs.get("present_since", now)
+                age = now - float(rs["last_seen"])
+                last_action = float(rs.get("last_action", 0) or 0)
+                if age >= grace and (cooldown <= 0 or now - last_action >= cooldown):
+                    do_action = "close"
+            else:
+                rs["present_since"] = None
+                rs["last_seen"] = None
+                rs["last_action"] = 0
+
+        elif action == "open":
+            present = running_ok if running_ok is not None else seen_now
+            if present:
+                rs["absent_since"] = None
+                if seen_now:
+                    rs["last_seen"] = now
+            else:
+                if rs.get("absent_since") is None:
+                    rs["absent_since"] = now
+                age = now - float(rs["absent_since"])
+                last_action = float(rs.get("last_action", 0) or 0)
+                if age >= grace and (cooldown <= 0 or now - last_action >= cooldown):
+                    do_action = "open"
+
+        rule_result = {
+            "action": do_action if do_action else "none",
+            "dry_run": bool(dry_run),
+            "seen": bool(seen_now),
+            "present": bool(present),
+            "age": round(age, 1) if age is not None else None,
+        }
+        if running_ok is not None:
+            rule_result["running"] = bool(running_ok)
+
+        if do_action:
+            cmd = rule.get(do_action)
+            if dry_run:
+                rule_result["action"] = "would_" + do_action
+            else:
+                res = run_shell(cmd, timeout=20)
+                rule_result["command_rc"] = res.returncode
+                rule_result["command_error"] = (res.stderr or "").strip()[:400] or None
+                rs["last_action"] = now
+                rs["last_action_kind"] = do_action
+                rs["last_action_rc"] = res.returncode
+                rs["last_action_iso"] = now_iso(now)
+                if res.returncode == 0:
+                    rule_result["action"] = do_action
+                else:
+                    rule_result["action"] = do_action + "_failed"
+
+        result["rules"][name] = rule_result
+
+    if not dry_run:
+        append_jsonl(log_path, {
+            "ts": now, "iso": now_iso(now), "windows": windows,
+            "rules": result["rules"],
+        })
+        write_json(state_path, state)
+    return result
+
+
+def init_config(path, force=False):
+    path = expand(path)
+    if path.exists() and not force:
+        raise ValueError(f"config already exists: {path}")
+    template = {
+        "log": {
+            "path": "~/.local/state/reaper/window.log",
+            "state": "~/.local/state/reaper/state.json",
+            "refresh_days": 60,
+            "refresh_mode": "rotate",
+        },
+        "window_probe": "printf '%s\\n' '[]'",
+        "rules": [],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(template, fh, indent=2)
+        fh.write("\n")
+    return path
+
+
+def print_human(result, verbose=False):
+    if not result.get("probe_ok"):
+        print(f"reaper: probe error: {result.get('error')}")
+        return
+    actions = []
+    for name, rr in result.get("rules", {}).items():
+        act = rr.get("action", "none")
+        if act != "none":
+            actions.append((name, rr))
+        if verbose:
+            print(f"reaper: rule {name}: seen={rr.get('seen')} present={rr.get('present')} "
+                  f"age={rr.get('age')} action={act}")
+    for name, rr in actions:
+        print(f"reaper: {name}: {rr.get('action')} "
+              f"(age={rr.get('age')}s, seen={rr.get('seen')}, present={rr.get('present')})")
+    if not actions:
+        print(f"reaper: no action ({result.get('windows', 0)} windows)" +
+              (" [log refreshed]" if result.get("log_refreshed") else ""))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="reaper",
+        description="Close or open applications from a window rule log + rules.",
+        epilog="Config-driven: window_probe + rules of open/close with shell commands. "
+               "Log refreshes every log.refresh_days (default 60 = two months).",
+    )
+    parser.add_argument("command", nargs="?", default="run",
+                        choices=("run", "init", "probe"),
+                        help="run (default), init [config], or probe")
+    parser.add_argument("arg", nargs="?", help="optional path for init")
+    parser.add_argument("-c", "--config", default=None,
+                        help=f"config path (default {DEFAULT_CONFIG})")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="evaluate and print actions without running commands or writing log/state")
+    parser.add_argument("--json", action="store_true", help="print JSON summary")
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--force", action="store_true", help="for init: overwrite existing config")
+    args = parser.parse_args(argv)
+
+    config_path = expand(args.config) if args.config else DEFAULT_CONFIG
+    try:
+        if args.command == "init":
+            out = init_config(expand(args.arg) if args.arg else config_path, force=args.force)
+            print(f"reaper: wrote {out}")
+            return 0
+        cfg = load_config(config_path)
+        logger = cfg["log"]
+        state_path = expand(logger["state"])
+        state = read_json(state_path, {}) or {}
+        if args.command == "probe":
+            windows, ok, err = probe_windows(cfg)
+            if not ok:
+                print(f"reaper: probe error: {err}", file=sys.stderr)
+                return 2
+            print(json.dumps(windows, indent=2, ensure_ascii=False))
+            return 0
+        result = evaluate(cfg, state, dry_run=args.dry_run, verbose=args.verbose)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print_human(result, verbose=args.verbose)
+        return 0 if result.get("probe_ok") else 2
+    except ValueError as exc:
+        print(f"reaper: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print(f"reaper: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
