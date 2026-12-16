@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""locksmith — config-driven encryption with runtime-unlocked keys.
+
+One job: encrypt and decrypt files/vaults according to a config, with key
+material stored obfuscated (split shares) and only assembled in memory at
+runtime. The crypto software is whatever you configure — age by default,
+rage/gpg/etc. by changing the templates.
+
+Config (default ~/.config/locksmith/config.json, or -c PATH / LOCKSMITH_CONFIG):
+
+{
+  "tools": {
+    "keygen": "age-keygen",
+    "encrypt": "age -r {recipient}",
+    "decrypt": "age -d -i {identity}",
+    "public": "age-keygen -y {identity}"
+  },
+  "keys": {
+    "messages": {
+      "recipient": "age1...",
+      "secret": {"scheme": "xor-shares", "shares": ["<b64>", "<b64>"]}
+    }
+  },
+  "vaults": {
+    "messages": {
+      "path": "~/.local/state/app/messages.age",
+      "key": "messages",
+      "format": "jsonl"        // or "raw"
+    }
+  }
+}
+
+Templates are argv lists (shell-free). Placeholders:
+  encrypt: {recipient}     reads plaintext on stdin, writes ciphertext on stdout
+  decrypt: {identity}      reads ciphertext on stdin, writes plaintext on stdout;
+                           {identity} is a /proc/self/fd path to an in-memory file
+                           when the key is stored as obfuscated shares
+  keygen:  prints the new secret key
+  public:  {identity} -> prints the public key / recipient
+
+Keys:
+  generated with `locksmith gen NAME` using tools.keygen (good key software).
+  The secret is split into XOR shares: every share is random-looking base64 and
+  no share alone is the key; only the XOR of all shares reassembles the secret,
+  in process memory, at runtime. (Obfuscation, not proof against an attacker
+  who can read both the config and this program.)
+
+Commands:
+  init                 write a starter config
+  gen NAME             generate a keypair, store key obfuscated in config
+  seal VAULT [-i F]    encrypt stdin/F into the vault's file (atomic)
+  open VAULT [-o F]    decrypt the vault's file to stdout/F
+  append VAULT [TEXT]  append a line to a jsonl vault (decrypt-modify-encrypt)
+  read VAULT           print lines from a jsonl vault (--last N, --since SEC)
+  status               show config, keys (never secrets), vaults, tools
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_CONFIG = Path(os.environ.get("LOCKSMITH_CONFIG", "~/.config/locksmith/config.json")).expanduser()
+
+DEFAULT_TOOLS = {
+    "keygen": "age-keygen",
+    "encrypt": "age -r {recipient}",
+    "decrypt": "age -d -i {identity}",
+    "public": "age-keygen -y {identity}",
+}
+
+SECRET_RE = re.compile(r"AGE-SECRET-KEY-1[0-9A-Z]+")
+PUBLIC_RE = re.compile(r"age1[0-9a-z]{20,}")
+
+
+class LockError(Exception):
+    pass
+
+
+def now_iso(ts=None):
+    ts = time.time() if ts is None else ts
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts))
+
+
+def expand(path):
+    return Path(os.path.expanduser(str(path)))
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def write_bytes_atomic(path, data, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def load_config(path=None):
+    path = Path(path).expanduser() if path else DEFAULT_CONFIG
+    cfg = read_json(path)
+    if not isinstance(cfg, dict):
+        raise LockError(f"no config at {path} — run `locksmith init` (or pass -c)")
+    tools = dict(DEFAULT_TOOLS)
+    tools.update(cfg.get("tools") or {})
+    cfg["tools"] = tools
+    cfg.setdefault("keys", {})
+    cfg.setdefault("vaults", {})
+    return cfg, path
+
+
+def xor_bytes(a, b):
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def obfuscate(secret, shares=2):
+    """Split secret into N XOR shares — any N-1 are random, all N unlock."""
+    data = secret.encode()
+    parts = [os.urandom(len(data)) for _ in range(max(1, shares) - 1)]
+    last = data
+    for part in parts:
+        last = xor_bytes(last, part)
+    parts.append(last)
+    return {"scheme": "xor-shares", "shares": [base64.b64encode(p).decode() for p in parts]}
+
+
+def unobfuscate(spec):
+    if not isinstance(spec, dict) or spec.get("scheme") != "xor-shares":
+        raise LockError("unsupported secret scheme (want xor-shares)")
+    shares = spec.get("shares") or []
+    if not shares:
+        raise LockError("key has no secret shares")
+    out = base64.b64decode(shares[0])
+    for token in shares[1:]:
+        part = base64.b64decode(token)
+        if len(part) != len(out):
+            raise LockError("secret shares have mismatched lengths")
+        out = xor_bytes(out, part)
+    try:
+        return out.decode()
+    except UnicodeDecodeError as exc:
+        raise LockError(f"secret shares do not reassemble a key: {exc}")
+
+
+def key_spec(cfg, name):
+    spec = (cfg.get("keys") or {}).get(name)
+    if not isinstance(spec, dict):
+        raise LockError(f"unknown key: {name}")
+    return spec
+
+
+def vault_spec(cfg, name):
+    spec = (cfg.get("vaults") or {}).get(name)
+    if not isinstance(spec, dict):
+        raise LockError(f"unknown vault: {name}")
+    if not spec.get("path"):
+        raise LockError(f"vault {name} has no path")
+    if not spec.get("key"):
+        raise LockError(f"vault {name} has no key")
+    return spec
+
+
+def run_argv(argv, stdin_bytes=None, pass_fds=()):
+    try:
+        return subprocess.run(
+            argv, input=stdin_bytes, capture_output=True, pass_fds=tuple(pass_fds),
+        )
+    except FileNotFoundError:
+        raise LockError(f"tool not found: {argv[0]}")
+    except Exception as exc:  # noqa: BLE001
+        raise LockError(f"failed to run {argv[0]}: {exc}")
+
+
+def expand_template(template, subs):
+    tokens = shlex.split(template)
+    out = []
+    for tok in tokens:
+        for key, val in subs.items():
+            tok = tok.replace("{" + key + "}", str(val))
+        out.append(tok)
+    return out
+
+
+class Identity:
+    """A runtime identity: either and external file path or an in-memory fd."""
+
+    def __init__(self, cfg, key_name):
+        spec = key_spec(cfg, key_name)
+        self.fd = None
+        self.path = None
+        if spec.get("identity_file"):
+            self.path = str(expand(spec["identity_file"]))
+        elif spec.get("secret"):
+            secret = unobfuscate(spec["secret"])
+            self.fd = os.memfd_create("locksmith-id")
+            os.write(self.fd, (secret + "\n").encode())
+            os.lseek(self.fd, 0, os.SEEK_SET)
+            self.path = f"/proc/self/fd/{self.fd}"
+        else:
+            raise LockError(f"key {key_name} has neither secret shares nor identity_file")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def encrypt_bytes(cfg, key_name, plaintext):
+    spec = key_spec(cfg, key_name)
+    recipient = spec.get("recipient")
+    if not recipient:
+        raise LockError(f"key {key_name} has no recipient")
+    argv = expand_template(cfg["tools"]["encrypt"], {"recipient": recipient})
+    res = run_argv(argv, stdin_bytes=plaintext)
+    if res.returncode != 0:
+        raise LockError(f"encrypt failed ({res.returncode}): {res.stderr.decode(errors='replace').strip()}")
+    return res.stdout
+
+
+def decrypt_bytes(cfg, key_name, ciphertext):
+    with Identity(cfg, key_name) as ident:
+        argv = expand_template(cfg["tools"]["decrypt"], {"identity": ident.path})
+        fds = (ident.fd,) if ident.fd is not None else ()
+        res = run_argv(argv, stdin_bytes=ciphertext, pass_fds=fds)
+    if res.returncode != 0:
+        raise LockError(f"decrypt failed ({res.returncode}): {res.stderr.decode(errors='replace').strip()}")
+    return res.stdout
+
+
+def derive_public(cfg, secret):
+    ident_fd = os.memfd_create("locksmith-id")
+    try:
+        os.write(ident_fd, (secret + "\n").encode())
+        os.lseek(ident_fd, 0, os.SEEK_SET)
+        argv = expand_template(cfg["tools"]["public"], {"identity": f"/proc/self/fd/{ident_fd}"})
+        res = run_argv(argv, pass_fds=(ident_fd,))
+    finally:
+        os.close(ident_fd)
+    if res.returncode == 0:
+        match = PUBLIC_RE.search(res.stdout.decode(errors="replace"))
+        if match:
+            return match.group(0)
+    return None
+
+
+def vault_read_raw(cfg, name):
+    spec = vault_spec(cfg, name)
+    path = expand(spec["path"])
+    if not path.exists():
+        raise LockError(f"vault {name}: no file at {path}")
+    return decrypt_bytes(cfg, spec["key"], path.read_bytes())
+
+
+def vault_write_raw(cfg, name, plaintext):
+    spec = vault_spec(cfg, name)
+    path = expand(spec["path"])
+    ciphertext = encrypt_bytes(cfg, spec["key"], plaintext)
+    write_bytes_atomic(path, ciphertext)
+    return path
+
+
+def with_vault_lock(path, fn):
+    lock_path = Path(str(path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fn()
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def parse_jsonl(data, name):
+    rows = []
+    for n, line in enumerate(data.decode("utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append((line, json.loads(line)))
+        except Exception as exc:  # noqa: BLE001
+            raise LockError(f"vault {name}: invalid jsonl line {n}: {exc}")
+    return rows
+
+
+def read_text_arg(text_args):
+    text = " ".join(text_args).strip()
+    if text:
+        return text
+    if not sys.stdin.isatty():
+        return sys.stdin.read().strip()
+    raise LockError("no input given (pass text or pipe stdin)")
+
+
+def cmd_init(args):
+    path = Path(args.config).expanduser() if args.config else DEFAULT_CONFIG
+    if path.exists() and not args.force:
+        raise LockError(f"config already exists: {path} (use --force to overwrite)")
+    cfg = {"tools": DEFAULT_TOOLS, "keys": {}, "vaults": {}}
+    write_json(path, cfg)
+    print(f"wrote {path}")
+    return 0
+
+
+def cmd_gen(args):
+    cfg, path = load_config(args.config)
+    name = args.name
+    if name in cfg["keys"] and not args.force:
+        raise LockError(f"key already exists: {name} (use --force to replace)")
+    argv = shlex.split(cfg["tools"]["keygen"])
+    res = run_argv(argv)
+    if res.returncode != 0:
+        raise LockError(f"keygen failed ({res.returncode}): {res.stderr.decode(errors='replace').strip()}")
+    blob = res.stdout.decode(errors="replace") + "\n" + res.stderr.decode(errors="replace")
+    match = SECRET_RE.search(blob)
+    if not match:
+        raise LockError("keygen produced no recognized secret key")
+    secret = match.group(0)
+    recipient = derive_public(cfg, secret)
+    if not recipient:
+        pub = PUBLIC_RE.search(blob)
+        recipient = pub.group(0) if pub else None
+    if not recipient:
+        raise LockError("could not determine public key/recipient for new key")
+    cfg["keys"][name] = {"recipient": recipient, "secret": obfuscate(secret, args.shares)}
+    write_json(path, cfg)
+    print(json.dumps({"key": name, "recipient": recipient, "shares": args.shares}, ensure_ascii=False))
+    return 0
+
+
+def cmd_seal(args):
+    cfg, _ = load_config(args.config)
+    spec = vault_spec(cfg, args.vault)
+    if args.input:
+        plaintext = Path(args.input).read_bytes()
+    else:
+        plaintext = sys.stdin.buffer.read()
+    path = expand(spec["path"])
+    ciphertext = encrypt_bytes(cfg, spec["key"], plaintext)
+    out = Path(args.output) if args.output else path
+    write_bytes_atomic(out, ciphertext)
+    print(f"sealed {out} ({len(ciphertext)} bytes)", file=sys.stderr)
+    return 0
+
+
+def cmd_open(args):
+    cfg, _ = load_config(args.config)
+    spec = vault_spec(cfg, args.vault)
+    src = Path(args.input) if args.input else expand(spec["path"])
+    if not src.exists():
+        raise LockError(f"vault {args.vault}: no file at {src}")
+    plaintext = decrypt_bytes(cfg, spec["key"], src.read_bytes())
+    if args.output:
+        write_bytes_atomic(Path(args.output), plaintext, mode=0o600)
+        print(f"opened {args.output} ({len(plaintext)} bytes)", file=sys.stderr)
+    else:
+        sys.stdout.buffer.write(plaintext)
+    return 0
+
+
+def cmd_append(args):
+    cfg, _ = load_config(args.config)
+    spec = vault_spec(cfg, args.vault)
+    if spec.get("format", "raw") != "jsonl":
+        raise LockError(f"vault {args.vault} is not format jsonl")
+    text = read_text_arg(args.text)
+    if "\n" in text:
+        raise LockError("append takes one line at a time")
+    try:
+        json.loads(text)
+    except Exception as exc:  # noqa: BLE001
+        raise LockError(f"append payload is not JSON: {exc}")
+    path = expand(spec["path"])
+
+    def modify():
+        lines = []
+        if path.exists():
+            lines = [line for line, _ in parse_jsonl(decrypt_bytes(cfg, spec["key"], path.read_bytes()), args.vault)]
+        lines.append(text)
+        plaintext = ("\n".join(lines) + "\n").encode("utf-8")
+        ciphertext = encrypt_bytes(cfg, spec["key"], plaintext)
+        write_bytes_atomic(path, ciphertext)
+        return len(lines)
+
+    count = with_vault_lock(path, modify)
+    print(json.dumps({"vault": args.vault, "appended": True, "lines": count}, ensure_ascii=False))
+    return 0
+
+
+def cmd_read(args):
+    cfg, _ = load_config(args.config)
+    spec = vault_spec(cfg, args.vault)
+    data = vault_read_raw(cfg, args.vault)
+    rows = parse_jsonl(data, args.vault)
+    cutoff = None
+    if args.since is not None:
+        cutoff = time.time() - args.since
+    if args.since_ts is not None:
+        cutoff = args.since_ts if cutoff is None else max(cutoff, args.since_ts)
+    if cutoff is not None:
+        filtered = []
+        for line, obj in rows:
+            ts = obj.get("ts") if isinstance(obj, dict) else None
+            if isinstance(ts, (int, float)) and ts < cutoff:
+                continue
+            filtered.append((line, obj))
+        rows = filtered
+    if args.last is not None and args.last >= 0:
+        rows = rows[-args.last:] if args.last else []
+    for line, _ in rows:
+        print(line)
+    return 0
+
+
+def cmd_status(args):
+    try:
+        cfg, path = load_config(args.config)
+    except LockError as exc:
+        raise exc
+    keys = {}
+    for name, spec in (cfg.get("keys") or {}).items():
+        sec = spec.get("secret") or {}
+        keys[name] = {
+            "recipient": spec.get("recipient"),
+            "identity_file": spec.get("identity_file"),
+            "secret_scheme": sec.get("scheme"),
+            "shares": len(sec.get("shares") or []),
+        }
+    vaults = {}
+    for name, spec in (cfg.get("vaults") or {}).items():
+        p = expand(spec.get("path", ""))
+        vaults[name] = {
+            "path": str(p), "key": spec.get("key"), "format": spec.get("format", "raw"),
+            "exists": p.exists(), "bytes": p.stat().st_size if p.exists() else 0,
+        }
+    result = {"config": str(path), "tools": cfg["tools"], "keys": keys, "vaults": vaults}
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    print(f"config: {path}")
+    print("tools: " + " · ".join(f"{k}={v}" for k, v in result["tools"].items()))
+    for name, info in keys.items():
+        sec = f"obfuscated ({info['shares']} shares)" if info["shares"] else (
+            f"identity_file {info['identity_file']}" if info["identity_file"] else "MISSING")
+        print(f"key {name}: recipient={info['recipient']} secret={sec}")
+    for name, info in vaults.items():
+        state = f"{info['bytes']} bytes" if info["exists"] else "missing"
+        print(f"vault {name}: {info['path']} · key={info['key']} · format={info['format']} · {state}")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="locksmith",
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Config-driven encryption; keys obfuscated at rest, unlocked in memory at runtime.",
+    )
+    parser.add_argument("-c", "--config", default=None, help="config path (default ~/.config/locksmith/config.json or LOCKSMITH_CONFIG)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="write a starter config")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("gen", help="generate a keypair and store the secret obfuscated in config")
+    p.add_argument("name")
+    p.add_argument("--shares", type=int, default=2, help="number of XOR shares (default 2)")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("seal", help="encrypt input (stdin or -i FILE) into the vault file")
+    p.add_argument("vault")
+    p.add_argument("-i", "--input", default="")
+    p.add_argument("-o", "--output", default="")
+    p.set_defaults(func=cmd_seal)
+
+    p = sub.add_parser("open", help="decrypt a vault file to stdout (or -o FILE)")
+    p.add_argument("vault")
+    p.add_argument("-i", "--input", default="")
+    p.add_argument("-o", "--output", default="")
+    p.set_defaults(func=cmd_open)
+
+    p = sub.add_parser("append", help="append one JSON line to a jsonl vault")
+    p.add_argument("vault")
+    p.add_argument("text", nargs="*")
+    p.set_defaults(func=cmd_append)
+
+    p = sub.add_parser("read", help="decrypt and print rows from a jsonl vault")
+    p.add_argument("vault")
+    p.add_argument("--last", type=int, default=None)
+    p.add_argument("--since", type=float, default=None, help="only rows newer than N seconds")
+    p.add_argument("--since-ts", type=float, default=None, help="only rows with ts >= EPOCH")
+    p.set_defaults(func=cmd_read)
+
+    p = sub.add_parser("status", help="show config, keys (never secrets), vaults, tools")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args) or 0
+    except LockError as exc:
+        print(f"locksmith: {exc}", file=sys.stderr)
+        return 2
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
