@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""fixpaths — rewrite moved path prefixes in text files and symlinks.
+
+Point it at old->new directory pairs and one or more roots. It finds references
+in absolute (/home/...), home-relative (~/..., $HOME/..., ${HOME}/...,
+systemd %h/...), relative (./..., ../...) and symlink form, rewrites them to the
+new location while preserving the original style, and never touches binary or
+VCS/cache trees. Dry-run by default; pass --write to change files.
+
+    fixpaths --move /old/dir=/new/dir [--move OLD=NEW ...] [ROOT ...]
+    fixpaths --map-file moves.txt [--write] [ROOT ...]
+    fixpaths --write --move ~/old=~/new ~/Desktop/ENGRAM ~/.config
+    fixpaths --selftest
+
+Options:
+    --move OLD=NEW     mapping; repeatable (OLD/NEW may be absolute or ~/...)
+    --map-file FILE    file with OLD=NEW lines; # comments and blanks ignored
+    --write            apply rewrites (default: report only)
+    --json             machine-readable JSON output
+    --exclude PATTERN  extra directory name/glob to skip (repeatable)
+    --max-size BYTES   skip files larger than this (default 2000000)
+    --no-symlinks      do not retarget symlinks
+    --allow-missing    rewrite/retarget even if the new target does not exist
+    --selftest         run built-in tests and exit
+    -h, --help         this help
+
+Styles are detected and kept: absolute stays absolute, ~ stays ~, $HOME stays
+$HOME, ${HOME} stays ${HOME}, {HOME} (f-string/template) stays {HOME},
+%h stays %h, and ./../ relative paths are
+recomputed relative to the referring file's directory. Symlinks are rewritten
+absolute->absolute or relative->relative. A path boundary check prevents
+/Software from matching /Software-old. Unmapped or missing-target items are
+reported; conflicts are reported, never silently dropped.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_EXCLUDES = {
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
+    ".cache", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".gradle",
+    ".next", ".nuxt", "build", "dist", "target", ".idea", ".tox",
+}
+TEXT_LIMIT = 2_000_000
+BINARY_EXT = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".tar",
+    ".mp4", ".mkv", ".mov", ".avi", ".webm", ".mp3", ".wav", ".flac", ".ogg",
+    ".db", ".sqlite", ".sqlite3", ".so", ".a", ".o", ".class", ".jar", ".aar",
+    ".apk", ".bin", ".exe", ".pack", ".idx", ".woff", ".woff2", ".ttf", ".otf",
+    ".pyc", ".pyo", ".pkl", ".npy", ".npz", ".parquet", ".arrow", ".onnx",
+    ".pt", ".pth", ".safetensors", ".model", ".wasm",
+}
+BOUND_LEFT = r"(?<![A-Za-z0-9_])"
+BOUND_RIGHT = r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])"
+
+
+def usage() -> str:
+    return __doc__ or ""
+
+
+def die(msg: str, code: int = 2):
+    print(f"fixpaths: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+class Mapping:
+    def __init__(self, old: str, new: str):
+        self.old = normalize_abs(old)
+        self.new = normalize_abs(new)
+        if self.old == self.new:
+            die(f"mapping is a no-op: {old}={new}")
+        if self.old == "/" or self.new == "/":
+            die("refusing to map '/'")
+        if self.new.startswith(self.old + "/") or self.old.startswith(self.new + "/"):
+            die(f"overlapping mapping would loop: {self.old}={self.new}")
+
+
+def normalize_abs(raw: str, base: Path | None = None) -> str:
+    s = str(raw).strip()
+    if s.startswith("~/"):
+        s = str(Path.home() / s[2:])
+    elif s == "~":
+        s = str(Path.home())
+    elif s.startswith("file://"):
+        s = s[7:]
+    if not os.path.isabs(s):
+        if base is not None:
+            s = str((base / s).resolve())
+        else:
+            s = os.path.abspath(s)
+    return os.path.normpath(s)
+
+
+def home_rel(path: str) -> str | None:
+    home = os.path.normpath(str(Path.home()))
+    p = os.path.normpath(path)
+    if p == home:
+        return ""
+    if p.startswith(home + "/"):
+        return p[len(home) + 1:]
+    return None
+
+
+class Rule:
+    """One textual style of a mapping."""
+    def __init__(self, old_form: str, new_form: str, style: str, mapping: Mapping):
+        self.old_form = old_form
+        self.new_form = new_form
+        self.style = style
+        self.mapping = mapping
+        self.re = re.compile(BOUND_LEFT + re.escape(old_form) + BOUND_RIGHT)
+
+
+def build_rules(mappings: list[Mapping]) -> list[Rule]:
+    rules: list[Rule] = []
+    for m in mappings:
+        rules.append(Rule(m.old, m.new, "absolute", m))
+        old_hr, new_hr = home_rel(m.old), home_rel(m.new)
+        if old_hr is not None:
+            new_hr = home_rel(m.new)
+            # ~/...
+            rules.append(Rule("~/" + old_hr, "~/" + new_hr, "tilde", m)
+                         if new_hr is not None else Rule("~/" + old_hr, m.new, "tilde", m))
+            # $HOME/...
+            rules.append(Rule("$HOME/" + old_hr,
+                              ("$HOME/" + new_hr) if new_hr is not None else m.new,
+                              "home", m))
+            # ${HOME}/...
+            rules.append(Rule("${HOME}/" + old_hr,
+                              ("${HOME}/" + new_hr) if new_hr is not None else m.new,
+                              "braced-home", m))
+            # Python f-string / template {HOME}/...
+            rules.append(Rule("{HOME}/" + old_hr,
+                              ("{HOME}/" + new_hr) if new_hr is not None else m.new,
+                              "py-home", m))
+            # systemd %h/...
+            rules.append(Rule("%h/" + old_hr,
+                              ("%h/" + new_hr) if new_hr is not None else m.new,
+                              "systemd-home", m))
+    # longest first so nested old roots match their specific form first
+    rules.sort(key=lambda r: len(r.old_form), reverse=True)
+    return rules
+
+
+def expand_form(form: str) -> str:
+    if form.startswith("~/"):
+        return str(Path.home() / form[2:])
+    if form.startswith("$HOME/"):
+        return str(Path.home() / form[6:])
+    if form.startswith("${HOME}/"):
+        return str(Path.home() / form[8:])
+    if form.startswith("{HOME}/"):
+        return str(Path.home() / form[7:])
+    if form.startswith("%h/"):
+        return str(Path.home() / form[3:])
+    return form
+
+
+def find_replacement_text(style: str, old: str, new: str, file_dir: Path) -> tuple[str, str | None]:
+    """Return (replacement, resolved_new_path or None). Handles relative rules."""
+    if style == "relative":
+        old_abs = os.path.normpath(old)
+        new_abs = os.path.normpath(new)
+        rel = os.path.relpath(new_abs, file_dir)
+        if not rel.startswith("."):
+            rel = "./" + rel
+        return rel, new_abs
+    return new, None
+
+
+def map_relative_candidate(candidate: str, file_dir: Path, mappings: list[Mapping]):
+    """If a ./ or ../ path resolves under an old mapping, return (new_token, old_abs, new_abs)."""
+    core = candidate
+    trail = ""
+    while core and core[-1] in ".,;:!?)]}\"'":
+        trail = core[-1] + trail
+        core = core[:-1]
+    if not core or not (core.startswith("./") or core.startswith("../")):
+        return None
+    try:
+        resolved = os.path.normpath(os.path.join(str(file_dir), core))
+    except Exception:
+        return None
+    for m in mappings:
+        if resolved == m.old or resolved.startswith(m.old + "/"):
+            suffix = resolved[len(m.old):]
+            new_abs = os.path.normpath(m.new + suffix)
+            rel = os.path.relpath(new_abs, str(file_dir))
+            if not rel.startswith("."):
+                rel = "./" + rel
+            return rel + trail, resolved, new_abs, m
+    return None
+
+
+REL_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\.\.?/)+(?:[^\s\"'`<>|;:)\]}]+)")
+
+
+def target_exists(path: str) -> bool:
+    return os.path.lexists(expand_form(path))
+
+
+def rewrite_line(line: str, file_path: Path, rules: list[Rule], mappings: list[Mapping],
+                 allow_missing: bool, hits: list[dict]):
+    if not any(r.old_form in line for r in rules) and "./" not in line and "../" not in line:
+        return line
+    file_dir = file_path.parent
+    # direct forms, longest old prefix first; callback records every occurrence
+    out = line
+    for r in rules:
+        def repl(m, r=r):
+            new_form = r.new_form
+            exists = target_exists(expand_form(new_form))
+            hits.append({
+                "file": str(file_path), "line": None, "style": r.style,
+                "old": m.group(0), "new": new_form, "dest_exists": exists,
+                "mapping": f"{r.mapping.old}={r.mapping.new}",
+            })
+            return new_form if (allow_missing or exists) else m.group(0)
+        out = r.re.sub(repl, out)
+    # relative ./ ../ paths resolved against this file's directory
+    def rel_repl(m):
+        got = map_relative_candidate(m.group(0), file_dir, mappings)
+        if not got:
+            return m.group(0)
+        new_token, old_abs, new_abs, mapping = got
+        exists = os.path.lexists(new_abs)
+        hits.append({
+            "file": str(file_path), "line": None, "style": "relative",
+            "old": old_abs, "new": new_abs, "dest_exists": exists,
+            "mapping": f"{mapping.old}={mapping.new}",
+            "token": m.group(0), "token_new": new_token,
+        })
+        return new_token if (allow_missing or exists) else m.group(0)
+    out = REL_RE.sub(rel_repl, out)
+    return out
+
+
+def rewrite_text_file(path: Path, rules: list[Rule], mappings: list[Mapping],
+                      allow_missing: bool, write: bool):
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        return [], f"read-error: {e}"
+    if len(raw) > 2_000_000:
+        return [], None
+    if path.suffix.lower() in BINARY_EXT:
+        return [], None
+    if b"\x00" in raw:
+        return [], None
+    forms = [r.old_form.encode("utf-8") for r in rules]
+    if not any(f in raw for f in forms) and b"./" not in raw and b"../" not in raw:
+        return [], None
+    try:
+        text = raw.decode("utf-8")
+        can_encode = True
+    except UnicodeDecodeError:
+        return [], None
+    hits: list[dict] = []
+    lines = text.splitlines(keepends=True)
+    new_lines = []
+    changed = False
+    for i, line in enumerate(lines, 1):
+        before_n = len(hits)
+        new_line = rewrite_line(line, path, rules, mappings, allow_missing, hits)
+        for h in hits[before_n:]:
+            h["line"] = i
+        if new_line != line:
+            changed = True
+        new_lines.append(new_line)
+    if changed and write:
+        try:
+            data = "".join(new_lines).encode("utf-8")
+            old_mode = path.stat().st_mode
+            fd, tmp = tempfile.mkstemp(prefix=".fixpaths-", dir=str(path.parent))
+            try:
+                os.write(fd, data)
+                os.close(fd)
+                os.chmod(tmp, old_mode & 0o7777)
+                os.replace(tmp, path)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+        except OSError as e:
+            return hits, f"write-error: {e}"
+    return hits, None
+
+
+def map_symlink_target(link: Path, target_raw: str, mappings: list[Mapping],
+                       allow_missing: bool):
+    """Return (new_target_raw or None, old_abs, new_abs) if mapped."""
+    if target_raw.startswith("~/"):
+        target_text_abs = str(Path.home() / target_raw[2:])
+        style = "tilde"
+    elif os.path.isabs(target_raw):
+        target_text_abs = target_raw
+        style = "absolute"
+    else:
+        target_text_abs = os.path.normpath(os.path.join(str(link.parent), target_raw))
+        style = "relative"
+    for m in mappings:
+        if target_text_abs == m.old or target_text_abs.startswith(m.old + "/"):
+            suffix = target_text_abs[len(m.old):]
+            new_abs = os.path.normpath(m.new + suffix)
+            if not allow_missing and not os.path.lexists(new_abs):
+                return None, target_text_abs, new_abs, style, False
+            if style == "absolute":
+                new_raw = new_abs
+            elif style == "tilde":
+                hr = home_rel(new_abs)
+                new_raw = ("~/" + hr) if hr is not None else new_abs
+            else:
+                new_raw = os.path.relpath(new_abs, str(link.parent))
+            return new_raw, target_text_abs, new_abs, style, True
+    return None, None, None, None, None
+
+
+def scan_root(root: Path, mappings: list[Mapping], rules: list[Rule],
+              excludes: set[str], max_size: int, do_symlinks: bool,
+              allow_missing: bool, write: bool):
+    hits: list[dict] = []
+    errors: list[dict] = []
+    roots = [root] if not root.is_dir() or root.is_symlink() else [root]
+    visited = set()
+
+    def visit(p: Path):
+        try:
+            st = os.lstat(p)
+        except OSError as e:
+            errors.append({"file": str(p), "error": str(e)})
+            return
+        if p.is_symlink():
+            if do_symlinks:
+                target = os.readlink(p)
+                new_t, old_abs, new_abs, style, ok = map_symlink_target(p, target, mappings, allow_missing)
+                if style is not None:
+                    hit = {"file": str(p), "line": None, "style": "symlink-" + style,
+                           "old": old_abs, "new": new_abs, "dest_exists": bool(ok),
+                           "mapping": next((f"{m.old}={m.new}" for m in mappings
+                                            if old_abs == m.old or old_abs.startswith(m.old + "/")), ""),
+                           "token": target, "token_new": new_t}
+                    hits.append(hit)
+                    if write and ok and new_t:
+                        tmp = p.parent / (p.name + ".fixpaths-tmp")
+                        try:
+                            if tmp.exists() or tmp.is_symlink():
+                                tmp.unlink()
+                            tmp.symlink_to(new_t, target_is_directory=p.is_dir() if p.exists() else False)
+                            os.replace(tmp, p)
+                        except OSError as e:
+                            errors.append({"file": str(p), "error": f"symlink-error: {e}"})
+            return
+        if p.is_dir():
+            if str(p) in visited:
+                return
+            visited.add(str(p))
+            try:
+                entries = sorted(p.iterdir(), key=lambda x: x.name)
+            except OSError as e:
+                errors.append({"file": str(p), "error": str(e)})
+                return
+            for e in entries:
+                if e.name in excludes:
+                    continue
+                if any(fnmatch.fnmatch(e.name, pat) for pat in excludes if any(c in pat for c in "*?[")):
+                    continue
+                visit(e)
+            return
+        if p.is_file():
+            try:
+                if p.stat().st_size > max_size:
+                    return
+            except OSError:
+                return
+            fhits, err = rewrite_text_file(p, rules, mappings, allow_missing, write)
+            hits.extend(fhits)
+            if err:
+                errors.append({"file": str(p), "error": err})
+
+    for entry in roots:
+        visit(entry)
+    return hits, errors
+
+
+def dedupe_hits(hits):
+    seen = set()
+    out = []
+    for h in hits:
+        key = (h.get("file"), h.get("line"), h.get("style"), h.get("old"), h.get("new"))
+        if key not in seen:
+            seen.add(key)
+            out.append(h)
+    return out
+
+
+def selftest() -> int:
+    import subprocess
+    with tempfile.TemporaryDirectory(prefix="fixpaths-selftest-") as td:
+        t = Path(td)
+        old = t / "old" / "dir"; new = t / "new" / "dir"
+        (old / "sub").mkdir(parents=True)
+        (new / "sub").mkdir(parents=True)
+        (new / "sub" / "f.txt").write_text("x")
+        m = [Mapping(str(old), str(new))]
+        rules = build_rules(m)
+        # absolute, tilde-ish home test (home mapping uses real home; use absolute+relative)
+        f = t / "ref.txt"
+        f.write_text(f"abs={old}/sub/f.txt\nrel=./old/dir/sub/f.txt\n")
+        hits, err = rewrite_text_file(f, rules, m, False, True)
+        assert not err
+        txt = f.read_text()
+        assert f"abs={new}/sub/f.txt" in txt, txt
+        assert "rel=./new/dir/sub/f.txt" in txt, txt
+        # boundary
+        f2 = t / "bound.txt"
+        f2.write_text(f"{old}-old/x\n")
+        rewrite_text_file(f2, rules, m, True, True)
+        assert f2.read_text() == f"{old}-old/x\n", f2.read_text()
+        # symlink absolute and relative
+        link = t / "link"; link.symlink_to(old / "sub" / "f.txt")
+        got, old_abs, new_abs, style, ok = map_symlink_target(link, os.readlink(link), m, False)
+        assert ok and got == str(new / "sub" / "f.txt"), (got, style)
+        link2 = t / "link2"; link2.symlink_to("old/dir/sub/f.txt")
+        got2, _, _, style2, ok2 = map_symlink_target(link2, os.readlink(link2), m, False)
+        assert ok2 and got2 == "new/dir/sub/f.txt" and style2 == "relative", (got2, style2)
+    print("fixpaths selftest: ok")
+    return 0
+
+
+def parse_moves(args) -> list[Mapping]:
+    pairs = []
+    if args.map_file:
+        p = Path(args.map_file).expanduser()
+        if not p.is_file():
+            die(f"map file not found: {p}")
+        for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if "=" not in s:
+                die(f"{p}:{i}: expected OLD=NEW")
+            o, n = s.split("=", 1)
+            pairs.append((o.strip(), n.strip()))
+    for spec in args.move or []:
+        if "=" not in spec:
+            die(f"--move expects OLD=NEW, got {spec!r}")
+        o, n = spec.split("=", 1)
+        pairs.append((o.strip(), n.strip()))
+    if not pairs:
+        die("at least one --move OLD=NEW or --map-file is required")
+    return [Mapping(o, n) for o, n in pairs]
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("roots", nargs="*", help="files/directories to scan (default: cwd)")
+    ap.add_argument("--move", action="append", metavar="OLD=NEW", help="path mapping (repeatable)")
+    ap.add_argument("--map-file", metavar="FILE", help="OLD=NEW lines file")
+    ap.add_argument("--write", action="store_true", help="apply changes (default dry-run)")
+    ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--exclude", action="append", default=[], help="extra dir name/glob to skip")
+    ap.add_argument("--max-size", type=int, default=TEXT_LIMIT, help="skip files bigger than this")
+    ap.add_argument("--no-symlinks", action="store_true", help="do not retarget symlinks")
+    ap.add_argument("--allow-missing", action="store_true", help="rewrite even if new target missing")
+    ap.add_argument("--selftest", action="store_true", help="run built-in tests")
+    args = ap.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    mappings = parse_moves(args)
+    rules = build_rules(mappings)
+    excludes = set(DEFAULT_EXCLUDES) | set(args.exclude or [])
+    roots = [Path(r).expanduser() for r in (args.roots or ["."])]
+    all_hits: list[dict] = []
+    all_errors: list[dict] = []
+    for root in roots:
+        if not root.exists() and not root.is_symlink():
+            all_errors.append({"file": str(root), "error": "not found"})
+            continue
+        hits, errors = scan_root(root, mappings, rules, excludes, args.max_size,
+                                 not args.no_symlinks, args.allow_missing, args.write)
+        all_hits.extend(hits)
+        all_errors.extend(errors)
+    all_hits = dedupe_hits(all_hits)
+    # attach line numbers already done per-file; counts
+    styles = {}
+    for h in all_hits:
+        styles[h["style"]] = styles.get(h["style"], 0) + 1
+    missing = [h for h in all_hits if not h.get("dest_exists")]
+    if args.json:
+        print(json.dumps({
+            "mode": "write" if args.write else "dry-run",
+            "mappings": [f"{m.old}={m.new}" for m in mappings],
+            "hits": all_hits, "errors": all_errors,
+            "summary": {"hits": len(all_hits), "by_style": styles,
+                        "missing_dest": len(missing), "errors": len(all_errors)},
+        }, indent=2))
+    else:
+        verb = "rewrote" if args.write else "would rewrite"
+        for h in all_hits:
+            exist = "ok" if h.get("dest_exists") else "MISSING"
+            loc = h["file"] + (f":{h['line']}" if h.get("line") else "")
+            extra = f" ({h['token']} -> {h['token_new']})" if h.get("token") else ""
+            print(f"{h['style']:13s} {exist:7s} {loc}: {h['old']} -> {h['new']}{extra}")
+        for e in all_errors:
+            print(f"ERROR {e['file']}: {e['error']}", file=sys.stderr)
+        print(f"{verb}: {len(all_hits)} reference(s) | " +
+              (", ".join(f"{k}={v}" for k, v in sorted(styles.items())) or "none") +
+              f" | missing dest: {len(missing)} | errors: {len(all_errors)}")
+        if not args.write and all_hits:
+            print("dry-run: pass --write to apply")
+    return 0 if not all_errors else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

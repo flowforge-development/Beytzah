@@ -50,6 +50,7 @@ addcmd foo.py
 | `decay` | `math/decay.py` | exponential decay accumulator / leaky integrator: replay an event log into per-channel pass/fail weights and a signed ability offset; old raw events stay recorded, larger balances decay harder, per-channel λ. Used by gymlab. See [`math/decay.md`](math/decay.md) |
 | `reaper` | `reaper` | config-driven window rule log + open/close rules: plug any DE/system in with a `window_probe` command and per-rule `running`/`open`/`close` shell commands; log refreshes every 60 days (configurable). See [`reaper.md`](reaper.md) |
 | `locksmith` | `locksmith` | config-driven encryption with runtime-unlocked keys: generate a key with configured key software (age/rage/…), store the secret as obfuscated XOR shares, seal/open files and append/read jsonl message vaults; crypto tool, keys and vaults all in config. See [`locksmith.md`](locksmith.md) |
+| `fixpaths` | `fixpaths` | rewrite moved path prefixes across text files + symlinks: absolute (`/home/...`), home (`~/...`, `$HOME/...`, `${HOME}/...`, systemd `%h/...`), relative (`./...`, `../...`) and symlink targets; keeps style, dry-run default, `--write`, boundary-safe, skips VCS/binary/cache trees |
 
 ## Ophanim — the desktop body
 
