@@ -23,6 +23,7 @@ Config (default ~/.config/reaper/config.json, or -c PATH):
       "grace_seconds": 3600,
       "cooldown_seconds": 0,
       "running": "exit 0 if app is running",
+      "skip_if": "exit 0 to skip the action this run (e.g. in a call)",
       "close": "command to close the app"
     },
     {
@@ -46,6 +47,10 @@ Rule actions:
   close  if the app is running and no matching window has been logged for
          grace_seconds, run `close`.
   open   if the app/window is absent for grace_seconds, run `open`.
+
+Per-rule optional `skip_if`: shell command run just before the action would
+fire. Exit 0 suppresses the action for that run (logged as `skipped`; the
+rule's last-action state is untouched, so it retries on the next run).
 
 The window rule log is append-only JSONL and refreshes every
 log.refresh_days (default 60 = two months), rotated to .1 or truncated.
@@ -234,6 +239,8 @@ def load_config(path):
             raise ValueError(f"rule {name}: close rule needs close command")
         if action == "open" and not rule.get("open"):
             raise ValueError(f"rule {name}: open rule needs open command")
+        if "skip_if" in rule and not str(rule.get("skip_if") or "").strip():
+            raise ValueError(f"rule {name}: skip_if must be a shell command")
     return cfg
 
 
@@ -363,7 +370,20 @@ def evaluate(cfg, state, dry_run=False, verbose=False):
 
         if do_action:
             cmd = rule.get(do_action)
-            if dry_run:
+            skip_if = rule.get("skip_if")
+            skipped = False
+            if skip_if:
+                sr = run_shell(skip_if, timeout=10)
+                rule_result["skip_if_rc"] = sr.returncode
+                skip_out = ((sr.stdout or "").strip() or (sr.stderr or "").strip())[:200]
+                if skip_out:
+                    rule_result["skip_if_output"] = skip_out
+                if sr.returncode == 0:
+                    skipped = True
+            if skipped:
+                rule_result["action"] = "skipped"
+                rule_result["skipped_by"] = "skip_if"
+            elif dry_run:
                 rule_result["action"] = "would_" + do_action
             else:
                 res = run_shell(cmd, timeout=20)
@@ -423,8 +443,12 @@ def print_human(result, verbose=False):
             print(f"reaper: rule {name}: seen={rr.get('seen')} present={rr.get('present')} "
                   f"age={rr.get('age')} action={act}")
     for name, rr in actions:
+        extra = ""
+        if rr.get("skipped_by") == "skip_if":
+            out = rr.get("skip_if_output")
+            extra = f", skip_if={out or rr.get('skip_if_rc')}"
         print(f"reaper: {name}: {rr.get('action')} "
-              f"(age={rr.get('age')}s, seen={rr.get('seen')}, present={rr.get('present')})")
+              f"(age={rr.get('age')}s, seen={rr.get('seen')}, present={rr.get('present')}{extra})")
     if not actions:
         print(f"reaper: no action ({result.get('windows', 0)} windows)" +
               (" [log refreshed]" if result.get("log_refreshed") else ""))

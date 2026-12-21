@@ -37,6 +37,7 @@ in that file.
       "grace_seconds": 3600,
       "cooldown_seconds": 300,
       "running": "pgrep -f '^(/opt/Equibop/equibop|/usr/bin/equibop)( |$)' >/dev/null",
+      "skip_if": "equibop-in-vc",
       "close": "pkill -TERM -f '^(/opt/Equibop/equibop|/usr/bin/equibop)( |$)' || true; sleep 2; pkill -KILL -f '^(/opt/Equibop/equibop|/usr/bin/equibop)( |$)' || true"
     },
     {
@@ -67,6 +68,7 @@ Fields:
 | `rules[].grace_seconds` | close: unseen this long before closing; open: absent this long before opening |
 | `rules[].cooldown_seconds` | minimum time between actions for this rule |
 | `rules[].running` | optional shell command; exit 0 = app/window is present |
+| `rules[].skip_if` | optional shell command run before an action; exit 0 = skip the action this run (e.g. don't close while in a call) |
 | `rules[].close` | shell command for `close` |
 | `rules[].open` | shell command for `open` |
 | `rules[].enabled` | optional; default `true` |
@@ -79,6 +81,11 @@ Fields:
 - **`open`** — if the app/window is absent for `grace_seconds` (presence =
   `running` if given, else a matching window in the probe), run `open`.
   `cooldown_seconds` prevents relaunch storms.
+- **`skip_if`** — runs only when the rule would take an action. Exit 0
+  suppresses the action (`action: "skipped"`, `skipped_by: "skip_if"`) and
+  leaves `last_action` untouched, so the rule retries on the next run; any
+  non-zero exit lets the action proceed. `--dry-run` still evaluates it and
+  reports `skipped` without running the action.
 - Every run appends one JSONL row to `log.path` with the probed windows and
   each rule's result. The log refreshes every `refresh_days` (default 60
   days): `rotate` keeps one `.1` backup; `truncate` clears it.
