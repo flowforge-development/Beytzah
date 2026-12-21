@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""query — talk to an opencode agent out loud.
+
+Say "query", ask, say "query finished". The ask is transcribed (here when it is
+short, by OpenRouter's fastest provider when it is long), sent to the opencode
+agent `query`, and the answer is read aloud with a desktop notification beside
+it (notifications never take focus). Saying "query" while
+it talks cuts it off and starts a new ask. An ask about the screen ("query, look
+at my screen …") carries a screenshot and moves the session to a vision model:
+its asks stay there until the session ends ("new session"). The notification names
+the model, and the voice reminds you every QUERY_REMIND minutes that you are still on it.
+
+Sessions live only while query runs: follow-ups share one until it goes quiet
+(QUERY_FOLLOWUP) or you end it, and then it is deleted from opencode. Voice
+commands, said after "query" (no "query finished" needed, they act at the pause):
+  "new session"       end this one; the next ask starts fresh (also "start over")
+  "new session, …"    the same, then the rest goes as the first ask of the new one
+  "end session"       end it and delete it (also terminate / close / kill session)
+  "session status"    which model, how many asks, how old (also "which model")
+  "stop"              close the ask, say nothing (also cancel / never mind)
+
+  query listen            run the ear (foreground; query.service runs this)
+  query ask TEXT...       skip the voice: send TEXT, speak and show the answer
+  query look [TEXT...]    the same with a screenshot attached (default: what's on my screen?)
+  query say TEXT...       read TEXT aloud (voice check)
+  query hush              stop the answer being read aloud right now
+  query wake FILE.wav     run the wake/end spotter over a recording (tuning)
+  query setup             make the venv and fetch the models (~600 MB)
+  query doctor            check every piece; exit 0 when ready
+  query unit              print a systemd user unit for `query listen`
+  query -h                this help
+
+Settings (environment, or KEY=value lines in ~/.config/query/env):
+  QUERY_AGENT=query            opencode agent
+  QUERY_MODEL=                 override the agent's model (provider/model)
+  QUERY_VISION=openrouter/~deepseek/deepseek-flash-latest   model for asks that carry the screen
+  QUERY_SCREEN=monitor         monitor (the one under the mouse) | all | window (the active one)
+  QUERY_CWD=$HOME              where the agent works
+  QUERY_WHISPER=small.en       local faster-whisper model, for short asks and as the fallback
+  QUERY_CLOUD_WORDS=10         asks longer than this (estimated from speaking time) are transcribed in
+                               the cloud: OpenRouter, fastest provider (0 = always, 9999 = never)
+  QUERY_STT_MODELS=cohere/transcribe-2-nano,elevenlabs/scribe-v3   cloud transcribers, tried in order
+  QUERY_VOICE=en_US-lessac-medium   piper voice (in $QUERY_HOME/voices)
+  QUERY_SOURCE=                PulseAudio/PipeWire source (default: the default mic)
+  QUERY_SENS=1                 wake sensitivity (higher wakes easier, lower is stricter)
+  QUERY_SPEAK=1                read answers aloud (0 = notification only)
+  QUERY_OVERLAY=notify         notify | off
+  QUERY_CHIME=1                soft tone on wake and on send
+  QUERY_FOLLOWUP=7200          seconds of quiet that end a session
+  QUERY_REMIND=30              minutes between spoken "still on DeepSeek" reminders (0 = never)
+  QUERY_QUIET=20               seconds of quiet that drop an ask never closed with "query finished"
+  QUERY_MAX=180                longest ask, seconds
+  QUERY_HOME=~/.local/share/query   venv, models, voices
+
+Exit codes: 0 ok · 1 usage · 2 not set up · 5 failed.
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONF = HOME / ".config" / "query" / "env"
+STATE = HOME / ".local" / "state" / "query"
+RATE = 16000
+HOP = 1600                                   # 0.1 s of audio per spotter step
+
+
+def load_conf():
+    if CONF.exists():
+        for line in CONF.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), os.path.expandvars(os.path.expanduser(v.strip())))
+
+
+load_conf()
+E = os.environ.get
+QHOME = Path(os.path.expanduser(E("QUERY_HOME", str(HOME / ".local" / "share" / "query"))))
+VENV_PY = QHOME / "venv" / "bin" / "python"
+KWS = QHOME / "kws"
+VOICES = QHOME / "voices"
+AGENT = E("QUERY_AGENT", "query")
+MODEL = E("QUERY_MODEL", "")
+VISION = E("QUERY_VISION", "openrouter/~deepseek/deepseek-flash-latest")
+SCREEN = E("QUERY_SCREEN", "monitor")
+CWD = os.path.expanduser(E("QUERY_CWD", str(HOME)))
+WHISPER = E("QUERY_WHISPER", "small.en")
+CLOUD_WORDS = float(E("QUERY_CLOUD_WORDS", "10") or 0)
+STT_MODELS = [m.strip() for m in E("QUERY_STT_MODELS", "cohere/transcribe-2-nano,elevenlabs/scribe-v3").split(",") if m.strip()]
+WORDS_PER_S = 2.5                            # speaking rate: 10 words is about 4 s of voice
+TAIL_S = 5.0                                 # a pause check reads only this much: the end phrase is there
+VOICE = E("QUERY_VOICE", "en_US-lessac-medium")
+SOURCE = E("QUERY_SOURCE", "")
+SENS = min(4.0, max(0.25, float(E("QUERY_SENS", "1") or 1)))
+SPEAK = E("QUERY_SPEAK", "1") != "0"
+OVERLAY = E("QUERY_OVERLAY", "notify")
+CHIME = E("QUERY_CHIME", "1") != "0"
+FOLLOWUP = float(E("QUERY_FOLLOWUP", "7200"))
+REMIND = float(E("QUERY_REMIND", "30") or 0)
+QUIET = float(E("QUERY_QUIET", "20"))
+MAXLEN = float(E("QUERY_MAX", "180"))
+
+KWS_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+KWS_FILES = ["tokens.txt", "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+             "decoder-epoch-12-avg-2-chunk-16-left-64.onnx", "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"]
+VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx"
+
+# The wake and end phrases in the spotter's sound pieces (GigaSpeech BPE), from the
+# model's own bpe.model (its best spelling and the runners-up), plus how the model
+# itself hears a stressed "Query" at the start of a phrase: QU E ER Y ("queery"),
+# found by running it as a plain recognizer. "Finished" is also said "finisht".
+WAKE = ["▁QU ER Y", "▁QU E ER Y", "▁QU E RY", "▁QU E R Y"]
+END = [w + " " + f for w in ("▁QU ER Y", "▁QU E ER Y", "▁QU E RY")
+       for f in ("▁F IN ISH ED", "▁FI N ISH ED", "▁F IN ISH T", "▁F IN ISH")]
+WAKE_THRESHOLD, END_THRESHOLD, BOOST = 0.25, 0.20, 1.5
+
+# Transcript cleanup: the wake word that opens the ask and the end phrase that closes it.
+LEAD = re.compile(r"^\W*(?:hey\W+)?(?:query|queries|quarry|curry|kweri|theory|very|carry)\b[\s,.:;!?-]*", re.I)
+# An ask about the screen. Loose on purpose: a needless screenshot costs one vision call,
+# a missed one gets an answer about nothing.
+SEES = re.compile(r"\b(?:(?:my|the|this|on|at|see|share|read)\s+(?:\w+\s+)?screen\b|screen ?shot|what am i looking at|what'?s on (?:my |the )?(?:screen|monitor|display))", re.I)
+TAIL = re.compile(r"[\s,.;:!?-]*(?:(?:query|queries|quarry|curry|kweri|theory|very|carry)[\s,.-]*)?(?:finished|finish|finishing|finnish)\W*$", re.I)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def die(code, msg):
+    print(f"query: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def in_venv():
+    try:
+        return Path(sys.prefix).resolve() == (QHOME / "venv").resolve()
+    except OSError:
+        return False
+
+
+def reexec():
+    """Heavy commands run on the venv's python (sherpa-onnx, faster-whisper, piper)."""
+    if not in_venv():
+        if not VENV_PY.exists():
+            die(2, f"not set up: run `query setup` (venv expected at {QHOME / 'venv'})")
+        os.execv(str(VENV_PY), [str(VENV_PY), os.path.realpath(__file__), *sys.argv[1:]])
+
+
+# ── the overlay: a desktop notification, updated in place, never focused ─────
+class Overlay:
+    def __init__(self):
+        self.id = None
+        self.ok = OVERLAY == "notify" and shutil.which("notify-send")
+
+    def show(self, title, body="", final=False, timeout=None):
+        if not self.ok:
+            return
+        args = ["notify-send", "--app-name=Query", "--icon=audio-input-microphone", "--print-id",
+                "-u", "normal" if final else "low", "-t", str(timeout if timeout is not None else (0 if final else 4000))]
+        if not final:
+            args += ["-h", "boolean:transient:true"]
+        if self.id:
+            args += ["-r", self.id]
+        try:
+            out = subprocess.run(args + [title, body], capture_output=True, text=True, timeout=5).stdout.strip()
+            if out.isdigit():
+                self.id = out
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def close(self):
+        """Take the notification down (before a screenshot, so it is not in it)."""
+        if self.ok and self.id:
+            subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                            "--object-path", "/org/freedesktop/Notifications",
+                            "--method", "org.freedesktop.Notifications.CloseNotification", self.id],
+                           capture_output=True, timeout=5)
+            self.id = None
+            time.sleep(0.4)            # let the popup fade
+
+    def reset(self):
+        self.id = None
+
+
+def screenshot():
+    """The screen as a PNG in the runtime dir (memory-backed, private). Returns the path or None."""
+    run = Path(os.environ.get("XDG_RUNTIME_DIR") or STATE) / "query"
+    run.mkdir(parents=True, exist_ok=True, mode=0o700)
+    out = run / f"screen-{int(time.time() * 1000)}.png"
+    if E("QUERY_TEST_SCREEN"):                 # test hook: a stand-in screenshot
+        shutil.copyfile(E("QUERY_TEST_SCREEN"), out)
+        return out
+    if shutil.which("spectacle"):
+        flag = {"all": "-f", "window": "-a"}.get(SCREEN, "-m")
+        cmd = ["spectacle", "-b", "-n", flag, "-o", str(out)]
+    elif shutil.which("grim"):
+        cmd = ["grim", str(out)]
+    elif shutil.which("gnome-screenshot"):
+        cmd = ["gnome-screenshot", "-f", str(out)] + (["-w"] if SCREEN == "window" else [])
+    else:
+        log("screen: no spectacle, grim or gnome-screenshot")
+        return None
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"screen: {e}")
+    if not out.exists() or out.stat().st_size == 0:
+        log("screen: capture failed")
+        return None
+    out.chmod(0o600)
+    return out
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# ── the voice ────────────────────────────────────────────────────────────────
+class Voice:
+    """Piper into pacat, sentence by sentence, so the first words come quickly."""
+
+    def __init__(self):
+        self.voice = None
+        self.proc = None
+        self.stop_flag = threading.Event()
+        self.lock = threading.Lock()
+
+    def load(self):
+        if self.voice is None:
+            import warnings
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            from piper import PiperVoice
+            self.voice = PiperVoice.load(str(VOICES / f"{VOICE}.onnx"))
+        return self.voice
+
+    def hush(self):
+        self.stop_flag.set()
+        p = self.proc
+        if p and p.poll() is None:
+            p.kill()
+
+    def say(self, text):
+        text = text.strip()
+        if not text:
+            return
+        with self.lock:
+            self.stop_flag.clear()
+            v = self.load()
+            rate = v.config.sample_rate
+            self.proc = subprocess.Popen(["pacat", "--raw", "--format=s16le", f"--rate={rate}", "--channels=1",
+                                          "--client-name=query", "--stream-name=answer", "--latency-msec=100"],
+                                         stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                for para in re.split(r"\n\s*\n", text):
+                    for chunk in v.synthesize(para):
+                        if self.stop_flag.is_set():
+                            raise BrokenPipeError
+                        self.proc.stdin.write(chunk.audio_int16_bytes)
+                    if self.stop_flag.is_set():
+                        raise BrokenPipeError
+                    self.proc.stdin.write(b"\0\0" * int(rate * 0.35))      # a breath between paragraphs
+                self.proc.stdin.close()
+                self.proc.wait()
+            except (BrokenPipeError, OSError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+            finally:
+                self.proc = None
+
+
+def chime(up=True):
+    """A soft two-note tone (rising: listening; falling: sent)."""
+    if not CHIME:
+        return
+    import numpy as np
+    sr = 24000
+    notes = (660, 880) if up else (880, 660)
+    parts = []
+    for f in notes:
+        t = np.arange(int(sr * 0.07)) / sr
+        env = np.minimum(1, np.minimum(t, t[::-1]) / 0.01)
+        parts.append(0.18 * env * np.sin(2 * np.pi * f * t))
+    pcm = (np.concatenate(parts) * 32767).astype("<i2").tobytes()
+    try:
+        p = subprocess.Popen(["pacat", "--raw", "--format=s16le", f"--rate={sr}", "--channels=1",
+                              "--client-name=query", "--stream-name=chime"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p.stdin.write(pcm)
+        p.stdin.close()
+    except OSError:
+        pass
+
+
+# ── the answer: split what is read aloud from what is only shown ─────────────
+DEPTHS = ("simple", "fog", "lore")
+
+
+def shape(reply):
+    # The depth tag belongs on the first line; models sometimes put it last or inline.
+    # Take the first one found and never read any of them aloud.
+    tag = re.compile(r"\[(simple|fog|lore)\]", re.I)
+    m = tag.search(reply)
+    depth = m.group(1).lower() if m else ""
+    text = tag.sub("", reply).strip()
+    sources = ""
+    m = re.search(r"^\s*Sources?:\s*$", text, re.I | re.M)
+    if m:
+        sources, text = text[m.end():].strip(), text[:m.start()].strip()
+    copy = []
+    keep = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            copy.append(line)
+        elif re.match(r"^\s*Copy:\s*", line):
+            copy.append(re.sub(r"^\s*Copy:\s*", "", line))
+        else:
+            keep.append(line)
+    shown = "\n".join(keep).strip()
+    spoken = shown
+    spoken = re.sub(r"https?://\S+", "", spoken)
+    spoken = re.sub(r"`([^`]*)`", r"\1", spoken)
+    spoken = re.sub(r"^\s{0,3}#{1,6}\s*", "", spoken, flags=re.M)
+    spoken = re.sub(r"^\s*[-*•]\s+", "", spoken, flags=re.M)
+    spoken = re.sub(r"\*\*|__|\*|_(?=\w)|(?<=\w)_", "", spoken)
+    spoken = re.sub(r"[ \t]+", " ", spoken).strip()
+    return depth, spoken, shown, copy, sources
+
+
+# ── the agent ────────────────────────────────────────────────────────────────
+def model_name(m):
+    """A name to say: openrouter/~deepseek/deepseek-flash-latest -> DeepSeek."""
+    m = (m or "").lower()
+    for k, v in (("deepseek", "DeepSeek"), ("nemotron", "Nemotron"), ("claude", "Claude"), ("gpt", "GPT"),
+                 ("gemini", "Gemini"), ("qwen", "Qwen"), ("kimi", "Kimi"), ("glm", "GLM")):
+        if k in m:
+            return v
+    return m.rsplit("/", 1)[-1] or "the agent's model"
+
+
+def agent_model():
+    if MODEL:
+        return MODEL
+    oc = Path(os.path.expanduser(E("XDG_CONFIG_HOME", "~/.config"))) / "opencode"
+    for d in ("agents", "agent"):
+        f = oc / d / f"{AGENT}.md"
+        if f.exists():
+            m = re.search(r"^model:\s*(\S+)", f.read_text(), re.M)
+            if m:
+                return m.group(1).strip("\"'")
+    return ""
+
+
+class Agent:
+    """One opencode session at a time, never kept: it ends after FOLLOWUP s of quiet, on
+    "new session" / "end session", and when query stops, and is then deleted from opencode.
+    Ids of live sessions are listed in STATE/sessions, so a crash's leftovers go next start."""
+    LEDGER = STATE / "sessions"
+
+    def __init__(self):
+        self.session = None
+        self.last = 0.0
+        self.started = 0.0
+        self.asks = 0
+        self.proc = None
+        self.saw = False           # a screenshot moved this session to the vision model, until it ends
+        self.reminded = 0.0        # when the last "still on DeepSeek" was said (or the move happened)
+        self.lock = threading.Lock()
+
+    # bookkeeping
+    def _ledger(self, add=None, drop=None):
+        ids = set(self.LEDGER.read_text().split()) if self.LEDGER.exists() else set()
+        if add:
+            ids.add(add)
+        if drop:
+            ids.discard(drop)
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.LEDGER.write_text("".join(i + "\n" for i in sorted(ids)))
+
+    @staticmethod
+    def _delete(sid):
+        try:
+            r = subprocess.run(["opencode", "session", "delete", sid], cwd=CWD, capture_output=True, text=True, timeout=30)
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def sweep(self):
+        """Delete sessions a crash left behind."""
+        if self.LEDGER.exists():
+            for sid in self.LEDGER.read_text().split():
+                if sid != self.session:
+                    self._delete(sid)
+                    self._ledger(drop=sid)
+
+    def live(self):
+        return bool(self.session) and time.time() - self.last < FOLLOWUP
+
+    def on_vision(self, image=None):
+        return bool(image) or (self.saw and self.live())
+
+    def model(self, image=None):
+        return VISION if self.on_vision(image) else agent_model()
+
+    def end(self):
+        """Stop whatever is running and delete the session. Returns True if there was one."""
+        self.cancel()
+        with self.lock:
+            sid, self.session, self.asks, self.saw = self.session, None, 0, False
+        if sid:
+            ok = self._delete(sid)
+            self._ledger(drop=sid) if ok else None
+            log(f"session ended ({'deleted' if ok else 'delete failed'})")
+        return bool(sid)
+
+    def tick(self):
+        """Called from the ear: end a session that has gone quiet."""
+        if self.session and self.proc is None and not self.live():
+            threading.Thread(target=self.end, daemon=True).start()
+
+    def cancel(self):
+        p = self.proc
+        if p and p.poll() is None:
+            p.terminate()
+
+    def ask(self, text, image=None):
+        if self.session and not self.live():
+            self.end()
+        cmd = ["opencode", "run", "--agent", AGENT, "--format", "json", "--archived"]
+        follow = bool(self.session)
+        if self.on_vision(image):
+            cmd += ["--model", VISION]
+        elif MODEL:
+            cmd += ["--model", MODEL]
+        if follow:
+            cmd += ["--session", self.session]
+        else:
+            cmd += ["--title", "query: " + text[:60]]
+        if image:
+            cmd += ["--file", str(image)]
+            text = "[Attached: a screenshot of my screen, taken just now.]\n" + text
+        cmd += ["--", text]
+        self.proc = subprocess.Popen(cmd, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        texts, err, session = [], "", None
+        for line in self.proc.stdout:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not session and ev.get("sessionID"):
+                session = ev["sessionID"]
+                if session != self.session:
+                    self._ledger(add=session)      # listed the moment it exists
+            t = ev.get("type")
+            part = ev.get("part") or {}
+            if t == "text" and part.get("text"):
+                texts.append(part["text"])
+            elif t in ("step_start", "step_finish"):
+                continue
+            elif t == "error":
+                e = ev.get("error") or {}
+                err = (e.get("data") or {}).get("message") or e.get("message") or json.dumps(e)[:200]
+            else:
+                texts = []          # a tool ran: what came before it was working notes, not the answer
+        self.proc.wait()
+        rc = self.proc.returncode
+        stderr = self.proc.stderr.read()
+        self.proc = None
+        if session:
+            with self.lock:
+                if session != self.session:
+                    self.started, self.asks = time.time(), 0
+                self.session, self.last = session, time.time()
+                self.asks += 1
+                if image and not self.saw:
+                    self.saw, self.reminded = True, time.time()
+        if rc and rc < 0:
+            return None, "cancelled"
+        reply = "\n\n".join(t.strip() for t in texts if t.strip())
+        if not reply:
+            err = err or (stderr.strip().splitlines() or ["no answer"])[-1]
+            return None, re.sub(r"\x1b\[[0-9;]*m", "", err)[:240]
+        return reply, None
+
+    def status(self):
+        if not self.live():
+            return f"No session. The next ask goes to {model_name(agent_model())}."
+        mins = int((time.time() - self.started) // 60)
+        age = "under a minute old" if mins < 1 else f"{mins} minute{'s' * (mins != 1)} old"
+        return (f"Session on {model_name(self.model())}, {self.asks} ask{'s' * (self.asks != 1)}, {age}."
+                + (f" Say new session to go back to {model_name(agent_model())}." if self.saw else ""))
+
+
+# ── voice commands ───────────────────────────────────────────────────────────
+# The whole ask, once "query" and "query finished" are cleaned off. Matched whole, so
+# "how do I end a session in tmux" is an ask, not a command.
+_S = r"(?:session|chat|conversation|context)"
+COMMANDS = [
+    ("new", re.compile(rf"(?:start |open |make |begin )?(?:a )?(?:new|fresh|clean) {_S}|start (?:over|fresh|again)|reset(?: (?:the |this )?{_S})?|clear (?:the |this |my )?{_S}")),
+    ("end", re.compile(rf"(?:end|terminate|close|kill|stop|quit|exit|finish|delete|drop) (?:the |this |my |current )?{_S}")),
+    ("status", re.compile(rf"(?:{_S} )?status|(?:which|what) (?:model|session)(?: (?:is this|are you(?: using| on)?|is it))?|are you (?:still )?(?:on|using) deep ?seek")),
+    ("stop", re.compile(r"stop|cancel|never ?mind|forget (?:it|that)|shut up|be quiet|quiet|hush|nothing")),
+]
+_FILL = re.compile(r"^(?:(?:please|okay|ok|um+|uh+|so|and|hey|query|now)\s+)+|(?:\s+(?:please|now|thanks|thank you|query))+$")
+
+
+def command(text):
+    """(name, rest) for a voice command, or (None, text). Only "new session" takes a rest."""
+    t = re.sub(r"[^\w' ]+", " ", text.lower())
+    t = _FILL.sub("", re.sub(r"\s+", " ", t).strip()).strip()
+    for name, rx in COMMANDS:
+        if rx.fullmatch(t):
+            return name, ""
+    m = re.match(r"\W*(?:(?:please|okay|ok|so)\W+)?(?:start (?:a )?|open (?:a )?)?(?:new|fresh) " + _S + r"\b[\s,.;:!?-]+(.{3,})$", text.strip(), re.I | re.S)
+    if m:
+        return "new", m.group(1).strip()
+    return None, text
+
+
+def remind(agent, voice, overlay):
+    """Every REMIND minutes of a session on the vision model, say so, when nothing else is talking."""
+    if not (REMIND and agent.saw and agent.live()) or time.time() - agent.reminded < REMIND * 60:
+        return
+    if agent.proc is not None or voice.proc is not None or voice.lock.locked():
+        return
+    agent.reminded = time.time()
+    name = model_name(VISION)
+    log(f"reminder: still on {name}")
+    overlay.show(f"Query · {name}", f"Still on {name}. Say <b>new session</b> to go back to {model_name(agent_model())}.",
+                 timeout=8000)
+    if SPEAK:
+        threading.Thread(target=voice.say, args=(f"Still on {name}. Say new session to switch.",), daemon=True).start()
+
+
+def run_command(name, agent, voice, overlay):
+    if name == "stop":
+        agent.cancel()
+        voice.hush()
+        overlay.show("Query", "Stopped.", timeout=2000)
+        return
+    if name == "status":
+        say = agent.status()
+    elif name == "new":
+        was = agent.end()
+        say = "New session" + ("" if was else ", already fresh") + f". On {model_name(agent_model())}."
+    else:
+        say = "Session ended." if agent.end() else "No session to end."
+    log(f"command: {name}")
+    overlay.show("Query · session", esc(say), timeout=4000)
+    if SPEAK:
+        voice.say(say)
+
+
+def answer(text, agent, voice, overlay, chimed=False, look=None):
+    """Send one ask and deliver the answer. Returns False if it was cut off.
+    look: True = attach the screen, None = attach it if the ask is about the screen."""
+    if look is None:
+        look = bool(SEES.search(text))
+    image = None
+    if look:
+        overlay.close()
+        image = screenshot()
+        if not image:
+            overlay.show("Query · failed", "Couldn't take a screenshot.", final=True, timeout=10000)
+            if SPEAK:
+                voice.say("I couldn't see the screen.")
+            return True
+    log(f"ask: {len(text)} chars" + (" + screen" if image else ""))
+    vision = agent.on_vision(image)
+    tag = f" · {model_name(VISION)}" if vision else ""
+    overlay.show(f"Query{tag} · " + ("looking…" if image else "thinking…"), esc(text))
+    t0 = time.time()
+    try:
+        reply, err = agent.ask(text, image)
+    finally:
+        if image:
+            image.unlink(missing_ok=True)
+    if err == "cancelled":
+        log("ask: cancelled")
+        return False
+    if err:
+        log(f"ask: failed: {err}")
+        overlay.show("Query · failed", esc(err), final=True, timeout=15000)
+        if SPEAK:
+            voice.say("Query failed. " + err.split(".")[0])
+        return True
+    depth, spoken, shown, copy, sources = shape(reply)
+    log(f"answer: {depth or 'untagged'} · {len(spoken.split())} words · {time.time() - t0:.1f}s")
+    STATE.mkdir(parents=True, exist_ok=True)
+    last = STATE / "last.md"
+    last.write_text(f"> {text}\n\n" + reply.strip() + "\n")
+    body = esc(shown)
+    if copy:
+        body += "\n\n<b>Copy:</b>\n" + esc("\n".join(copy))
+    if len(body) > 900 or sources:
+        body = body[:900] + ("…" if len(body) > 900 else "") + f'\n\n<a href="file://{last}">whole answer</a>'
+    overlay.show(("Query · " + depth if depth else "Query") + tag, body, final=True,
+                 timeout=0 if depth == "lore" else max(8000, 400 * len(spoken.split())))
+    if SPEAK:
+        voice.say(spoken)
+    return True
+
+
+# ── the ear ──────────────────────────────────────────────────────────────────
+def keywords(which, sens=SENS):
+    """One spotter per phrase: "query" while idle, "query finished" during an ask.
+    ("query" is the start of "query finished": in one list the short one fires first and
+    the end phrase is never heard. sherpa-onnx 2.0.4 ignores a per-stream keyword list,
+    so each phrase gets its own spotter and keywords file.)"""
+    def line(sp, thr, tag):
+        return f"{sp} :{min(6.0, BOOST * sens):.2f} #{min(0.9, max(0.02, thr / sens)):.3f} @{tag}"
+    if which == "idle":
+        return "/".join(line(s, WAKE_THRESHOLD, "QUERY") for s in WAKE)
+    return "/".join(line(s, END_THRESHOLD, "QUERY_FINISHED") for s in END)
+
+
+class Spotters:
+    """{"idle": the "query" spotter, "ask": the "query finished" spotter}, each with a stream."""
+
+    def __init__(self):
+        import sherpa_onnx
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.k, self.s = {}, {}
+        for which in ("idle", "ask"):
+            kw = STATE / f"keywords-{which}.txt"
+            kw.write_text(keywords(which).replace("/", "\n") + "\n")
+            self.k[which] = sherpa_onnx.KeywordSpotter(
+                tokens=str(KWS / KWS_FILES[0]), encoder=str(KWS / KWS_FILES[1]), decoder=str(KWS / KWS_FILES[2]),
+                joiner=str(KWS / KWS_FILES[3]), keywords_file=str(kw), num_threads=1)
+            self.s[which] = self.k[which].create_stream()
+
+    def fresh(self, which):
+        self.s[which] = self.k[which].create_stream()
+
+    def feed(self, which, x):
+        """Audio in; the tag of a phrase heard ("" if none)."""
+        k, s = self.k[which], self.s[which]
+        s.accept_waveform(RATE, x)
+        hit = ""
+        while k.is_ready(s):
+            k.decode_stream(s)
+            r = k.get_result(s)
+            if r:
+                hit = r
+                k.reset_stream(s)
+        return hit
+
+
+class AGC:
+    """Nihillum's automatic gain: this kind of mic hands over speech at a few % of full
+    scale, and the spotter expects normal levels. Bring recent peaks up to ~0.4."""
+
+    def __init__(self):
+        self.env = 0.02
+
+    def __call__(self, x):
+        import numpy as np
+        pk = float(np.abs(x).max()) if len(x) else 0.0
+        # fast attack, ~1.5 s release (per 0.1 s hop)
+        self.env = self.env + 0.5 * (pk - self.env) if pk > self.env else self.env * 0.993
+        gain = min(30.0, max(1.0, 0.4 / max(self.env, 1e-4)))
+        return np.clip(x * gain, -1, 1), gain
+
+
+def openrouter_key():
+    """OpenRouter key, read when needed and never written anywhere: $OPENROUTER_API_KEY, else
+    the one opencode already holds (its credential table, or auth.json in older versions)."""
+    if E("OPENROUTER_API_KEY"):
+        return E("OPENROUTER_API_KEY")
+    data = Path(os.path.expanduser(E("XDG_DATA_HOME", "~/.local/share"))) / "opencode"
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{data / 'opencode.db'}?mode=ro", uri=True, timeout=2)
+        try:
+            row = con.execute("select value from credential where integration_id = 'openrouter' and active = 1").fetchone()
+        finally:
+            con.close()
+        if row:
+            return json.loads(row[0]).get("key")
+    except Exception:
+        pass
+    try:
+        return json.loads((data / "auth.json").read_text())["openrouter"]["key"]
+    except Exception:
+        return None
+
+
+class Transcriber:
+    """Short asks: local faster-whisper. Longer ones (CLOUD_WORDS): OpenRouter's transcription
+    endpoint at its fastest provider, falling back down STT_MODELS and then to local."""
+
+    def __init__(self):
+        self.m = None
+        self.lock = threading.Lock()
+        self.local()                           # loaded up front: short asks need it at once
+
+    def local(self):
+        if self.m is None:
+            from faster_whisper import WhisperModel
+            self.m = WhisperModel(WHISPER, device="cpu", compute_type="int8",
+                                  cpu_threads=max(2, (os.cpu_count() or 4) // 2))
+        return self.m
+
+    def __call__(self, pcm, cloud=False, final=False):
+        import numpy as np
+        pk = float(np.abs(pcm).max()) if len(pcm) else 0
+        if pk > 0:
+            pcm = pcm * min(30.0, 0.7 / pk)
+        t0 = time.time()
+        if cloud:
+            text, model = self.cloud(pcm)
+            if text is not None:
+                if final:
+                    log(f"stt: {model} · {len(pcm) / RATE:.0f} s in {time.time() - t0:.1f}s")
+                return text
+        with self.lock:
+            text = self._run(pcm)
+        if final:
+            log(f"stt: local {WHISPER} · {len(pcm) / RATE:.0f} s in {time.time() - t0:.1f}s")
+        return text
+
+    def cloud(self, pcm):
+        import base64
+        import io
+        import urllib.request
+        import wave
+        key = openrouter_key()
+        if not key:
+            log("stt: no OpenRouter key, using local")
+            return None, None
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes((pcm.clip(-1, 1) * 32767).astype("<i2").tobytes())
+        audio = base64.b64encode(buf.getvalue()).decode()
+        for model in STT_MODELS:
+            # No prompt: it made one model four times slower and made another answer the ask.
+            body = {"model": model, "input_audio": {"data": audio, "format": "wav"}, "language": "en",
+                    "provider": {"sort": "latency"}}
+            req = urllib.request.Request("https://openrouter.ai/api/v1/audio/transcriptions",
+                                         data=json.dumps(body).encode(),
+                                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                                                  "X-Title": "query"})
+            try:
+                with urllib.request.urlopen(req, timeout=4 + len(pcm) / RATE / 8) as r:
+                    return json.load(r).get("text", "").strip(), model
+            except Exception as e:
+                log(f"stt: {model} failed ({str(e)[:80]})")
+        return None, None
+
+    def _run(self, pcm):
+        segs, _ = self.local().transcribe(pcm.astype("float32"), language="en", beam_size=3,
+                                          condition_on_previous_text=False,
+                                          initial_prompt="Query, what's the weather tomorrow? Query finished.")
+        return " ".join(s.text.strip() for s in segs).strip()
+
+
+def ended(t):
+    """Does the transcript end with the end phrase?"""
+    return bool(re.search(r"(?:query|queries|quarry|curry|kweri|theory|very|carry)\W*(?:finished|finish|finnish)\W*$", t.strip(), re.I))
+
+
+def clean(t):
+    t = LEAD.sub("", t.strip())
+    t = TAIL.sub("", t).strip()
+    return t
+
+
+def listen():
+    import numpy as np
+    log(f"loading: spotter, whisper {WHISPER}, voice {VOICE}")
+    spot = Spotters()
+    stt = Transcriber()
+    voice = Voice()
+    voice.load()
+    agent = Agent()
+    agent.sweep()
+    overlay = Overlay()
+    signal.signal(signal.SIGUSR1, lambda *_: voice.hush())
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))      # so `finally` ends the session
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "pid").write_text(str(os.getpid()))
+
+    rec_cmd = ["parecord", "--raw", "--format=s16le", f"--rate={RATE}", "--channels=1",
+               "--client-name=query", "--stream-name=ear", "--latency-msec=60"]
+    if SOURCE:
+        rec_cmd += ["-d", SOURCE]
+    test = E("QUERY_TEST_WAV")         # tests: a recording in place of the mic, at real-time speed
+    if test:
+        rec_cmd = ["ffmpeg", "-loglevel", "error", "-i", test, "-af", f"apad=pad_dur={QUIET + 15}",
+                   "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-"]
+    rec = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    samples = 0
+    t_start = time.time()
+    agc = AGC()
+    floor = None
+    pre = []                       # the last 0.8 s: the ask can start right on the wake word
+    mode = "idle"
+    ask = []
+    t_wake = t_voice = 0.0
+    voiced = 0
+    # The end phrase has two listeners: the spotter (instant) and the transcriber, which
+    # reads the ask so far at every pause and sends it if it ends with "query finished".
+    checks = []                    # (voice time the check covers, transcript) from the check thread
+    checking = False
+    checked = 0.0                  # voice time last handed to a check
+    heard = ""                     # the latest transcript of this ask
+    log(f"listening ({SOURCE or 'default mic'}): say \"query\" … \"query finished\"")
+
+    def deliver(text, reason):
+        text = clean(text)
+        name, text = command(text)
+        if name:
+            run_command(name, agent, voice, overlay)
+            if not text:
+                return
+        log(f"heard: {len(text.split())} words ({reason})")
+        if not text:
+            overlay.show("Query", "Didn't catch anything.", timeout=2500)
+            return
+        answer(text, agent, voice, overlay)
+
+    jobs = []
+
+    def finish(reason, text=None):
+        """Close the ask and send it: text given = already transcribed."""
+        nonlocal mode, ask
+        pcm = np.concatenate(ask) if ask else np.zeros(0, "float32")
+        cloud = long_ask()
+        ask, mode = [], "idle"
+        spot.fresh("idle")
+        chime(up=False)
+        if text is None:
+            overlay.show("Query · transcribing…", f"{len(pcm) / RATE:.0f} s of speech")
+        t = threading.Thread(target=lambda: deliver(stt(pcm, cloud=cloud, final=True) if text is None else text, reason),
+                             daemon=True)
+        jobs.append(t)
+        t.start()
+
+    def drop(reason):
+        """Close the ask without sending it."""
+        nonlocal mode, ask
+        ask, mode = [], "idle"
+        spot.fresh("idle")
+        log(f"ask dropped: {reason}")
+        say = f"Not sent: {reason}."
+        if heard:
+            say += f"\n\nHeard: <i>{esc(clean(heard))}</i>"
+        overlay.show("Query", say, timeout=6000)
+
+    def long_ask():
+        """More than CLOUD_WORDS words, by speaking time: then the cloud transcribes it."""
+        return voiced * HOP / RATE * WORDS_PER_S > CLOUD_WORDS
+
+    def check(pcm, at, whole, cloud):
+        jobs.append(threading.current_thread())
+        nonlocal checking
+        try:
+            checks.append((at, stt(pcm, cloud=cloud), whole))
+        finally:
+            checking = False
+
+    try:
+        while True:
+            raw = rec.stdout.read(HOP * 2)
+            if not raw or len(raw) < HOP * 2:
+                if test:
+                    for t in jobs:
+                        t.join()
+                    return 0
+                log("mic stream ended")
+                return 5
+            x = np.frombuffer(raw, "<i2").astype("float32") / 32768
+            samples += len(x)
+            now = samples / RATE           # audio time: steady, and the same for a recording
+            if test and now > time.time() - t_start:
+                time.sleep(now - (time.time() - t_start))
+            e = float(np.log(np.mean(x * x) + 1e-10))
+            floor = e if floor is None else (floor + 0.2 * (e - floor) if e < floor else floor + 0.002 * (e - floor))
+            speech = e > floor + 2.0
+            if mode == "ask":
+                ask.append(x)
+                if speech:
+                    voiced += 1
+                    t_voice = now
+            else:
+                pre.append(x)
+                del pre[:-8]
+            g, _ = agc(x)
+            hit = spot.feed(mode, g)
+            if hit == "QUERY_FINISHED" and mode == "ask":
+                log("end phrase (spotter)")
+                finish("query finished")
+            elif hit and mode == "idle":
+                voice.hush()
+                agent.cancel()
+                overlay.reset()
+                chime(up=True)
+                overlay.show("Query · listening", "Ask, then say <b>query finished</b>.", timeout=0)
+                log("wake")
+                mode, ask, voiced = "ask", list(pre), 0
+                spot.fresh("ask")
+                t_wake = t_voice = now
+                pre, checks, heard, checked = [], [], "", 0.0
+            elif mode == "idle":
+                agent.tick()
+                remind(agent, voice, overlay)
+            if mode == "ask":
+                while checks:
+                    at, text, whole = checks.pop(0)
+                    heard = text or heard
+                    if text and at == t_voice and ended(text):     # nothing said since: it ends the ask
+                        log("end phrase (transcriber)")
+                        finish("query finished", text if whole else None)    # only a tail: read it all
+                        break
+                    if whole and text and at == t_voice and command(clean(text))[0] and not command(clean(text))[1]:
+                        log("voice command")                        # a command acts at the pause
+                        finish("command", text)
+                        break
+                if mode != "ask":
+                    continue
+                pause = now - t_voice
+                if voiced >= 2 and pause >= 1.5 and not checking and checked != t_voice:
+                    checking, checked = True, t_voice
+                    pcm = np.concatenate(ask)
+                    whole = len(pcm) <= TAIL_S * RATE
+                    threading.Thread(target=check, args=(pcm[-int(TAIL_S * RATE):], t_voice, whole, long_ask()),
+                                     daemon=True).start()
+                if voiced < 3 and now - t_wake > 10:
+                    drop("nothing heard")
+                elif voiced >= 3 and pause > QUIET:
+                    drop(f'no "query finished" after {QUIET:.0f} s of quiet')
+                elif now - t_wake > MAXLEN:
+                    drop(f"longer than {MAXLEN:.0f} s")
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        rec.kill()
+        voice.hush()
+        agent.end()
+
+
+# ── commands ─────────────────────────────────────────────────────────────────
+def cmd_wake(path):
+    """Run the spotter over a WAV (any rate, mono or stereo) and list what fired."""
+    import numpy as np
+    import wave
+    w = wave.open(path)
+    sr, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
+    a = np.frombuffer(w.readframes(n), "<i2").astype("float32") / 32768
+    if ch > 1:
+        a = a.reshape(-1, ch).mean(1)
+    if sr != RATE:
+        a = np.interp(np.arange(0, len(a), sr / RATE), np.arange(len(a)), a).astype("float32")
+    spot = Spotters()
+    mode = "idle"
+    agc = AGC()
+    hits = 0
+    a = np.concatenate([a, np.zeros(RATE, "float32")])        # a second of quiet lets the last word land
+    for i in range(0, len(a), HOP):
+        g, _ = agc(a[i:i + HOP])
+        k = spot.feed(mode, g)
+        if k:
+            hits += 1
+            print(f"{i / RATE:6.2f}s  {k}")
+            mode = "ask" if mode == "idle" else "idle"         # the same turn-taking as `listen`
+            spot.fresh(mode)
+    print(f"{hits} hit(s) in {len(a) / RATE:.1f}s")
+    return 0 if hits else 3
+
+
+def cmd_setup():
+    import tarfile
+    import urllib.request
+    QHOME.mkdir(parents=True, exist_ok=True)
+    if not VENV_PY.exists():
+        if shutil.which("uv"):
+            subprocess.run(["uv", "venv", "-q", str(QHOME / "venv")], check=True)
+        else:
+            subprocess.run([sys.executable, "-m", "venv", str(QHOME / "venv")], check=True)
+    pkgs = ["sherpa-onnx", "faster-whisper", "numpy", "piper-tts"]
+    if shutil.which("uv"):
+        subprocess.run(["uv", "pip", "install", "-q", "--python", str(VENV_PY), *pkgs], check=True)
+    else:
+        subprocess.run([str(VENV_PY), "-m", "pip", "install", "-q", *pkgs], check=True)
+    if not all((KWS / f).exists() for f in KWS_FILES):
+        KWS.mkdir(parents=True, exist_ok=True)
+        tmp = QHOME / "kws.tar.bz2"
+        print("fetching the wake-word model (18 MB)…")
+        urllib.request.urlretrieve(KWS_URL, tmp)
+        with tarfile.open(tmp) as t:
+            for m in t.getmembers():
+                if Path(m.name).name in KWS_FILES + ["bpe.model"]:
+                    m.name = Path(m.name).name
+                    t.extract(m, KWS, filter="data")
+        tmp.unlink()
+    VOICES.mkdir(parents=True, exist_ok=True)
+    if not (VOICES / f"{VOICE}.onnx").exists():
+        if VOICE != "en_US-lessac-medium":
+            die(2, f"voice {VOICE} not in {VOICES}: put the .onnx and .onnx.json there")
+        print("fetching the voice (63 MB)…")
+        for suffix in ("", ".json"):
+            urllib.request.urlretrieve(VOICE_URL + suffix, VOICES / f"{VOICE}.onnx{suffix}")
+    print(f"fetching whisper {WHISPER}…")
+    subprocess.run([str(VENV_PY), "-c", f"from faster_whisper import WhisperModel; WhisperModel({WHISPER!r}, device='cpu', compute_type='int8')"], check=True)
+    print("ready. Agent file: agents/query.md (link it into ~/.config/opencode/agents/)")
+    return 0
+
+
+def cmd_doctor():
+    ok = True
+
+    def check(name, good, hint=""):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"{'ok ' if good else 'NO '} {name}{'' if good else '  — ' + hint}")
+    for b in ("opencode", "parecord", "pacat"):
+        check(b, shutil.which(b), "install it")
+    check("screenshot (spectacle, grim or gnome-screenshot)",
+          any(shutil.which(b) for b in ("spectacle", "grim", "gnome-screenshot")), "only needed for screen asks")
+    check("notify-send", shutil.which("notify-send") or OVERLAY != "notify", "install libnotify-bin or set QUERY_OVERLAY=off")
+    check("OpenRouter key (cloud transcription, screen asks)", openrouter_key(),
+          "connect OpenRouter in opencode or set OPENROUTER_API_KEY; short asks still work locally")
+    check("venv", VENV_PY.exists(), "query setup")
+    check("wake model", all((KWS / f).exists() for f in KWS_FILES), "query setup")
+    check(f"voice {VOICE}", (VOICES / f"{VOICE}.onnx").exists(), "query setup")
+    oc = Path(os.path.expanduser(E("XDG_CONFIG_HOME", "~/.config"))) / "opencode"
+    check(f"opencode agent '{AGENT}'", any((oc / d / f"{AGENT}.md").exists() for d in ("agents", "agent")),
+          f"link agents/query.md into {oc / 'agents'}/")
+    print("query: ready" if ok else "query: not ready")
+    return 0 if ok else 2
+
+
+UNIT = """[Unit]
+Description=query: say "query", ask, say "query finished"
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart={exe} listen
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def cmd_hush():
+    try:
+        os.kill(int((STATE / "pid").read_text()), signal.SIGUSR1)
+        return 0
+    except (OSError, ValueError):
+        die(3, "no listening query to hush")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "setup":
+        return cmd_setup()
+    if cmd == "doctor":
+        return cmd_doctor()
+    if cmd == "hush":
+        return cmd_hush()
+    if cmd == "unit":
+        exe = shutil.which("query") or os.path.realpath(__file__)
+        print(UNIT.format(exe=exe), end="")
+        return 0
+    if cmd in ("listen", "ask", "say", "wake", "look"):
+        reexec()
+        if cmd == "listen":
+            return listen()
+        if cmd == "wake":
+            if not rest:
+                die(1, "usage: query wake FILE.wav")
+            return cmd_wake(rest[0])
+        text = " ".join(rest).strip()
+        if not text and cmd != "look":
+            die(1, f"usage: query {cmd} TEXT")
+        voice = Voice()
+        if cmd == "say":
+            voice.say(text)
+            return 0
+        agent = Agent()
+        try:                                   # a one-shot: its session goes with it
+            if cmd == "look":
+                return 0 if answer(text or "What's on my screen?", agent, voice, Overlay(), look=True) else 5
+            name, rest = command(text)
+            if name:
+                run_command(name, agent, voice, Overlay())
+                if not rest:
+                    return 0
+                text = rest
+            return 0 if answer(text, agent, voice, Overlay()) else 5
+        finally:
+            agent.end()
+    die(1, f"unknown command: {cmd} (query -h)")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
