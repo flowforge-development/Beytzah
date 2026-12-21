@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""scribe — a UI for bulk manual tasks that need a human in the loop.
+
+Tagging, verifying, rating, deciding: anything where a person must look at each
+item and answer the same few questions. You write one JSON file (the recipe):
+a `fields` list that says which controls to show (buttons, sliders, text
+fields) and an `items` list of things to look at (text, images, audio, video,
+tables, links; several at once). scribe shows one item at a time in the
+browser, in dark mode, and writes every answer straight back into the same file.
+
+    scribe recipe.json            open the recipe in the browser
+    scribe recipe.json -p 8080    choose the port (default 7373)
+    scribe recipe.json --no-open  do not open a browser tab
+    scribe --example > new.json   print a starter recipe
+    scribe recipe.json --stats    print progress and exit
+
+Recipe:
+    {"title": "...", "instructions": "...",
+     "fields": [
+       {"id": "ok",    "type": "buttons", "label": "Correct?", "options": ["yes", "no"]},
+       {"id": "tags",  "type": "buttons", "multiple": true, "options": ["blurry", "dark"]},
+       {"id": "score", "type": "slider",  "min": 1, "max": 5, "step": 1, "default": 3},
+       {"id": "note",  "type": "text",    "lines": 3, "placeholder": "why"}],
+     "items": [
+       {"id": "a1", "title": "First", "tags": ["hard"],
+        "content": [{"type": "text",  "label": "Claim", "text": "..."},
+                    {"type": "image", "src": "pics/a1.png"},
+                    {"type": "table", "rows": [["k", "v"], ["k2", "v2"]]}],
+        "options": {"ok": ["yes", "no", "unclear"]},
+        "status": "todo", "answers": {}}]}
+
+Field types: buttons (one choice, or several with "multiple": true), slider, text.
+Content types: text, image, audio, video, table, link. `src` is a path beside
+the recipe, or a URL. An item's `options` replaces a field's options for that
+item only. status is todo, done or skipped; scribe fills in `answers` and
+`finished`. Next marks the item done, Skip marks it skipped, the list on the
+left selects any item, and a done item can be reopened.
+
+Only your own machine can reach it (127.0.0.1), and only files in the recipe's
+folder are served. Python 3.9+, no dependencies.
+"""
+import argparse, datetime, json, mimetypes, os, secrets, sys, tempfile, threading, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+EXAMPLE = {
+    "title": "Example: check the captions",
+    "instructions": "Say whether each caption matches its item. Next saves and marks it finished; Skip moves on.",
+    "fields": [
+        {"id": "match", "type": "buttons", "label": "Caption matches?", "options": ["yes", "partly", "no"]},
+        {"id": "problems", "type": "buttons", "label": "Problems", "multiple": True,
+         "options": ["wrong subject", "wrong count", "spelling", "offensive"]},
+        {"id": "quality", "type": "slider", "label": "Quality", "min": 1, "max": 5, "step": 1, "default": 3},
+        {"id": "note", "type": "text", "label": "Note", "lines": 2, "placeholder": "optional"},
+    ],
+    "items": [
+        {"id": "1", "title": "A text item", "tags": ["easy"], "status": "todo", "answers": {},
+         "content": [{"type": "text", "label": "Source", "text": "Two cats asleep on a red sofa."},
+                     {"type": "text", "label": "Caption", "text": "Three cats on a sofa."}]},
+        {"id": "2", "title": "A table and a link", "tags": ["hard"], "status": "todo", "answers": {},
+         "content": [{"type": "table", "label": "Record", "rows": [["field", "value"], ["name", "Ada"], ["born", "1815"]]},
+                     {"type": "link", "label": "Reference", "href": "https://en.wikipedia.org/wiki/Ada_Lovelace"}]},
+    ],
+}
+
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>scribe</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;--bg:#0f1115;--panel:#171a21;--line:#262b36;--text:#e6e8ee;--dim:#8a92a6;--acc:#7aa2f7;--ok:#6fcf97;--skip:#e0af68}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif;display:flex}
+#side{width:300px;min-width:220px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column}
+#side header{padding:12px;border-bottom:1px solid var(--line)}
+#side h1{font-size:15px;margin:0 0 6px}#prog{color:var(--dim);font-size:13px}
+#bar{height:4px;background:var(--line);border-radius:2px;margin-top:6px}#bar div{height:4px;background:var(--ok);border-radius:2px}
+#filters{display:flex;gap:4px;margin-top:8px;flex-wrap:wrap}
+#q{width:100%;margin-top:8px}
+#list{overflow:auto;flex:1}
+.row{padding:7px 12px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;gap:8px;align-items:baseline}
+.row:hover{background:#1d212b}.row.cur{background:#222838;box-shadow:inset 3px 0 var(--acc)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--line);flex:none;position:relative;top:-1px}
+.done .dot{background:var(--ok)}.skipped .dot{background:var(--skip)}
+.row span.t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row.done span.t{color:var(--dim)}
+.tag{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:9px;padding:0 6px;white-space:nowrap}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+#item{flex:1;overflow:auto;padding:20px 28px}
+#item h2{margin:0 0 4px;font-size:20px}#meta{color:var(--dim);font-size:13px;margin-bottom:14px}
+#how{color:var(--dim);font-size:13px;white-space:pre-wrap}details{margin-bottom:14px}summary{color:var(--dim);font-size:13px;cursor:pointer}
+.part{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin-bottom:12px}
+.part .lab,.field .lab{font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:var(--dim);margin-bottom:4px}
+.part .txt{white-space:pre-wrap;overflow-wrap:anywhere}.part .txt.mono{font-family:ui-monospace,monospace;font-size:13px}
+.part .txt.big{font-size:19px;line-height:1.7}
+.part img,.part video{max-width:100%;max-height:60vh;border-radius:4px}.part audio{width:100%}
+table{border-collapse:collapse}td{border:1px solid var(--line);padding:4px 10px;vertical-align:top;white-space:pre-wrap}
+tr:first-child td{color:var(--dim)}a{color:var(--acc)}
+#form{border-top:1px solid var(--line);background:var(--panel);padding:14px 28px;max-height:48vh;overflow:auto}
+.field{margin-bottom:12px}.opts{display:flex;flex-wrap:wrap;gap:6px}
+button{font:inherit;color:var(--text);background:#20242e;border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover{border-color:var(--dim)}button.on{background:var(--acc);border-color:var(--acc);color:#0b0d12;font-weight:600}
+button.small{padding:2px 9px;font-size:12px}
+input[type=text],textarea{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 9px}
+textarea{resize:vertical}input[type=range]{width:min(420px,100%);accent-color:var(--acc);vertical-align:middle}
+.val{display:inline-block;min-width:3em;margin-left:10px;color:var(--acc);font-weight:600}
+#nav{display:flex;gap:8px;align-items:center;margin-top:6px}#nav .sp{flex:1}
+#next{background:var(--ok);border-color:var(--ok);color:#0b0d12;font-weight:600}#skip{border-color:var(--skip);color:var(--skip)}
+#msg{color:var(--dim);font-size:13px}
+@media(max-width:800px){body{flex-direction:column}#side{width:auto;max-height:32vh}}
+</style></head><body>
+<div id="side"><header><h1 id="title"></h1><div id="prog"></div><div id="bar"><div></div></div>
+<div id="filters"></div><input id="q" type="text" placeholder="filter by title or tag"></header><div id="list"></div></div>
+<div id="main"><div id="item"></div><div id="form"><div id="fields"></div>
+<div id="nav"><button id="back">Back</button><span id="msg"></span><span class="sp"></span>
+<button id="reopen">Reopen</button><button id="skip" title="Ctrl+Right">Skip</button><button id="next" title="Ctrl+Enter">Next (mark finished)</button></div></div></div>
+<script>
+const TOKEN="__TOKEN__";let R=null,cur=-1,show="all",dirty=false,seen=false;
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const status=it=>it.status||"todo";
+const src=s=>/^https?:\/\//.test(s)?s:"/file?p="+encodeURIComponent(s)+"&t="+TOKEN;
+const opt=o=>typeof o==="object"?{v:o.value,l:o.label??String(o.value)}:{v:o,l:String(o)};
+
+async function load(){R=await (await fetch("/recipe?t="+TOKEN)).json();R.items=R.items||[];R.fields=R.fields||[];
+  $("title").textContent=R.title||"scribe";document.title=(R.title||"scribe")+" · scribe";
+  const f=$("filters");["all","todo","done","skipped"].forEach(s=>{const b=el("button","small",s);b.onclick=()=>{show=s;list()};b.dataset.s=s;f.append(b)});
+  let i=R.items.findIndex(it=>status(it)==="todo");open(i<0?0:i)}
+
+function list(){const q=$("q").value.toLowerCase(),L=$("list");L.textContent="";
+  document.querySelectorAll("#filters button").forEach(b=>b.classList.toggle("on",b.dataset.s===show));
+  R.items.forEach((it,i)=>{const s=status(it);if(show!=="all"&&s!==show)return;
+    const hay=((it.title||it.id||"")+" "+(it.tags||[]).join(" ")).toLowerCase();if(q&&!hay.includes(q))return;
+    const r=el("div","row "+s+(i===cur?" cur":""));r.append(el("span","dot"),el("span","t",it.title||it.id||"item "+(i+1)));
+    (it.tags||[]).slice(0,2).forEach(t=>r.append(el("span","tag",t)));r.onclick=()=>go(i);L.append(r)});
+  const n=R.items.length,d=R.items.filter(it=>status(it)==="done").length,k=R.items.filter(it=>status(it)==="skipped").length;
+  $("prog").textContent=d+" of "+n+" finished"+(k?" · "+k+" skipped":"");document.querySelector("#bar div").style.width=(n?100*d/n:0)+"%";
+  const c=document.querySelector(".row.cur");if(c)c.scrollIntoView({block:"nearest"})}
+
+function part(p){const d=el("div","part");if(p.label)d.append(el("div","lab",p.label));const t=p.type||"text";
+  if(t==="text"){const x=el("div","txt"+(p.mono?" mono":"")+(p.big?" big":""),p.text??"");x.dir="auto";d.append(x)}
+  else if(t==="image"){const x=el("img");x.src=src(p.src);x.alt=p.alt||"";d.append(x)}
+  else if(t==="audio"||t==="video"){const x=el(t);x.controls=true;x.src=src(p.src);d.append(x)}
+  else if(t==="table"){const tb=el("table");(p.rows||[]).forEach(r=>{const tr=el("tr");r.forEach(c=>{const td=el("td",null,c==null?"":String(c));td.dir="auto";tr.append(td)});tb.append(tr)});d.append(tb)}
+  else if(t==="link"){const a=el("a",null,p.text||p.href);if(/^https?:\/\//.test(p.href||""))a.href=p.href;a.target="_blank";a.rel="noopener noreferrer";d.append(a)}
+  else d.append(el("div","txt","(unknown content type: "+t+")"));
+  if(p.caption)d.append(el("div","lab",p.caption));return d}
+
+function field(f,it){const a=it.answers,d=el("div","field");d.append(el("div","lab",f.label||f.id));
+  if(f.type==="buttons"){const o=el("div","opts");((it.options||{})[f.id]||f.options||[]).map(opt).forEach(({v,l})=>{const b=el("button",null,l);
+      const on=()=>f.multiple?(a[f.id]||[]).includes(v):a[f.id]===v;b.classList.toggle("on",on());
+      b.onclick=()=>{if(f.multiple){const s=new Set(a[f.id]||[]);s.has(v)?s.delete(v):s.add(v);a[f.id]=[...s]}else a[f.id]=a[f.id]===v?null:v;
+        dirty=true;o.querySelectorAll("button").forEach(x=>x.classList.remove("on"));fields(it)};o.append(b)});d.append(o)}
+  else if(f.type==="slider"){const r=el("input");r.type="range";r.min=f.min??0;r.max=f.max??10;r.step=f.step??1;
+    const v=el("span","val");const set=a[f.id]!=null;r.value=set?a[f.id]:(f.default??r.min);v.textContent=set?a[f.id]:"not set";
+    r.oninput=()=>{a[f.id]=Number(r.value);v.textContent=r.value;dirty=true};d.append(r,v)}
+  else{const x=el((f.lines||1)>1?"textarea":"input");if(x.tagName==="INPUT")x.type="text";else x.rows=f.lines;x.dir="auto";
+    x.placeholder=f.placeholder||"";x.value=a[f.id]??"";x.oninput=()=>{a[f.id]=x.value;dirty=true};d.append(x)}
+  return d}
+function fields(it){const F=$("fields");const y=$("form").scrollTop;F.textContent="";R.fields.forEach(f=>F.append(field(f,it)));$("form").scrollTop=y}
+
+function open(i){cur=i;const it=R.items[i],I=$("item");I.textContent="";if(!it){I.append(el("h2",null,"No items in this recipe."));list();return}
+  it.answers=it.answers||{};I.append(el("h2",null,it.title||it.id||"item "+(i+1)));
+  I.append(Object.assign(el("div",null,(i+1)+" of "+R.items.length+" · "+status(it)+((it.tags||[]).length?" · "+it.tags.join(", "):"")),{id:"meta"}));
+  if(R.instructions){const d=el("details");d.open=!seen;seen=true;d.append(el("summary",null,"Instructions"),Object.assign(el("div",null,R.instructions),{id:"how"}));I.append(d)}
+  (it.content||[]).forEach(p=>I.append(part(p)));I.scrollTop=0;fields(it);$("reopen").style.display=status(it)==="todo"?"none":"";list()}
+
+async function save(i,st){const it=R.items[i];if(!it)return true;if(st)it.status=st;
+  try{const r=await fetch("/save",{method:"POST",headers:{"Content-Type":"application/json","X-Scribe":TOKEN},
+      body:JSON.stringify({index:i,id:it.id??null,status:status(it),answers:it.answers||{}})});
+    if(!r.ok)throw new Error(await r.text());const j=await r.json();it.finished=j.finished;dirty=false;$("msg").textContent="saved";return true}
+  catch(e){$("msg").textContent="NOT SAVED: "+e.message;return false}}
+async function go(i){if(dirty&&!(await save(cur)))return;open(i)}
+function after(){const n=R.items.length;for(let k=1;k<=n;k++){const j=(cur+k)%n;if(status(R.items[j])==="todo")return j}return Math.min(cur+1,n-1)}
+$("next").onclick=async()=>{if(await save(cur,"done"))open(after())};
+$("skip").onclick=async()=>{if(await save(cur,"skipped"))open(after())};
+$("reopen").onclick=async()=>{if(await save(cur,"todo"))open(cur)};
+$("back").onclick=()=>go(Math.max(0,cur-1));$("q").oninput=list;
+addEventListener("keydown",e=>{if(e.ctrlKey&&e.key==="Enter"){e.preventDefault();$("next").click()}if(e.ctrlKey&&e.key==="ArrowRight"){e.preventDefault();$("skip").click()}});
+addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});
+load();
+</script></body></html>"""
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write(path, data):
+    """Replace the recipe in one step, so a crash cannot leave half a file."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".scribe-", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def stats(data):
+    items = data.get("items", [])
+    n = {s: sum(1 for i in items if i.get("status", "todo") == s) for s in ("todo", "done", "skipped")}
+    return f"{len(items)} items: {n['done']} done, {n['skipped']} skipped, {n['todo']} to do"
+
+
+def serve(recipe, port, open_tab):
+    recipe = Path(recipe).resolve()
+    root, token, lock = recipe.parent, secrets.token_urlsafe(16), threading.Lock()
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, kind="text/plain; charset=utf-8"):
+            body = body if isinstance(body, bytes) else body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if self.headers.get("Host") not in hosts:
+                return self.send(403, "wrong host")
+            if u.path == "/":
+                return self.send(200, PAGE.replace("__TOKEN__", token), "text/html; charset=utf-8")
+            if q.get("t", [""])[0] != token:
+                return self.send(403, "missing token")
+            if u.path == "/recipe":
+                with lock:
+                    return self.send(200, recipe.read_bytes(), "application/json; charset=utf-8")
+            if u.path == "/file":
+                p = (root / q.get("p", [""])[0]).resolve()
+                if not p.is_relative_to(root) or not p.is_file() or p == recipe:
+                    return self.send(404, "not found")
+                kind = mimetypes.guess_type(p.name)[0] or ""
+                if not kind.startswith(("image/", "audio/", "video/")) or kind == "image/svg+xml":
+                    return self.send(415, "only pictures, sound and video are served")
+                return self.send(200, p.read_bytes(), kind)
+            self.send(404, "not found")
+
+        def do_POST(self):
+            if self.headers.get("Host") not in hosts or self.headers.get("X-Scribe") != token or self.path != "/save":
+                return self.send(403, "refused")
+            try:
+                msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if msg["status"] not in ("todo", "done", "skipped") or not isinstance(msg["answers"], dict):
+                    raise ValueError("bad status or answers")
+                with lock:
+                    data = read(recipe)                       # re-read: the file may have gained items meanwhile
+                    items = data.get("items", [])
+                    i = msg["index"]
+                    if not (isinstance(i, int) and 0 <= i < len(items) and items[i].get("id") == msg["id"]):
+                        i = next((k for k, it in enumerate(items) if msg["id"] is not None and it.get("id") == msg["id"]), None)
+                    if i is None:
+                        raise ValueError("item not found in the recipe; reload the page")
+                    items[i]["status"], items[i]["answers"] = msg["status"], msg["answers"]
+                    if msg["status"] == "todo":
+                        items[i].pop("finished", None)
+                    else:
+                        items[i]["finished"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+                    write(recipe, data)
+                self.send(200, json.dumps({"finished": items[i].get("finished")}), "application/json")
+            except Exception as e:
+                self.send(400, str(e))
+
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
+    except OSError as e:
+        sys.exit(f"scribe: cannot use port {port} ({e.strerror}); try -p with another number")
+    url = f"http://127.0.0.1:{port}/"
+    print(f"scribe: {recipe.name} · {stats(read(recipe))}\n        {url}   (Ctrl+C to stop; answers are saved as you go)")
+    if open_tab:
+        threading.Timer(0.3, webbrowser.open, [url]).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nscribe: " + stats(read(recipe)))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="scribe", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("recipe", nargs="?", help="the JSON recipe; answers are written back into it")
+    ap.add_argument("-p", "--port", type=int, default=7373)
+    ap.add_argument("--no-open", action="store_true", help="do not open a browser tab")
+    ap.add_argument("--example", action="store_true", help="print a starter recipe and exit")
+    ap.add_argument("--stats", action="store_true", help="print progress and exit")
+    a = ap.parse_args()
+    if a.example:
+        return print(json.dumps(EXAMPLE, ensure_ascii=False, indent=1))
+    if not a.recipe:
+        ap.error("give a recipe file (or --example)")
+    try:
+        data = read(a.recipe)
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list) or not isinstance(data.get("fields"), list):
+            raise ValueError('a recipe is an object with a "fields" list and an "items" list')
+        for f in data["fields"]:
+            if "id" not in f or f.get("type") not in ("buttons", "slider", "text"):
+                raise ValueError(f"field {f!r}: needs an id and a type of buttons, slider or text")
+    except (OSError, ValueError) as e:
+        sys.exit(f"scribe: {a.recipe}: {e}")
+    if a.stats:
+        return print(stats(data))
+    serve(a.recipe, a.port, not a.no_open)
+
+
+if __name__ == "__main__":
+    main()
