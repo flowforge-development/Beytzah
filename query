@@ -221,7 +221,7 @@ _test_shots = 0
 def screenshot():
     """The screen now, as a PNG in the runtime dir. Returns its path, or None."""
     global _test_shots
-    out = rundir() / f"screen-{int(time.time() * 1000)}.png"
+    out = rundir() / f"screen-{time.time_ns()}.png"
     if E("QUERY_TEST_SCREEN"):                 # test hook: stand-in screenshots, one per call, the last repeats
         shots = E("QUERY_TEST_SCREEN").split(",")
         shutil.copyfile(shots[min(_test_shots, len(shots) - 1)], out)
