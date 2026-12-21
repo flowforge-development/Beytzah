@@ -248,9 +248,9 @@ def png_size(path):
 
 
 def changed_box(old, new, W, H):
-    """The box (x, y, w, h) around everything that changed between two screenshots, padded
-    30 px, or None. From Ophanim's diff_union: difference, gray, threshold 5 %, and the
-    bounding box of what is left. (Ophanim diffs each monitor apart because it acts on one;
+    """The box (x, y, w, h) around everything that changed between two screenshots, or None.
+    From Ophanim's diff_union: difference, gray, threshold 5 %, and the bounding box of what
+    is left. The diff sent is the new screenshot cut to this box: the changed pixels, readable. (Ophanim diffs each monitor apart because it acts on one;
     query only needs the context, so the whole capture is one image and one crop.)"""
     r = subprocess.run(["magick", str(old), str(new), "-compose", "difference", "-composite",
                         "-colorspace", "gray", "-threshold", "5%", "-format", "%@", "info:"],
@@ -259,9 +259,7 @@ def changed_box(old, new, W, H):
     if not m or int(m.group(1)) == 0 or int(m.group(2)) == 0:
         return None
     bw, bh, bx, by = map(int, m.groups())
-    x0, y0 = max(0, bx - 30), max(0, by - 30)
-    x1, y1 = min(W, bx + bw + 30), min(H, by + bh + 30)
-    return x0, y0, x1 - x0, y1 - y0
+    return bx, by, min(bw, W - bx), min(bh, H - by)
 
 
 def screen_view(shot, seen):

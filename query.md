@@ -123,9 +123,9 @@ the whole screen is one picture.
 
 **Only what changed is sent again.** The first screen ask in a session sends the whole
 screen. After that, query diffs the new screenshot against the last one the model saw
-(ImageMagick: difference, gray, threshold 5 %, bounding box, padded 30 px; this is
-Ophanim's `diff_union`, on the whole frame) and sends one crop of what changed, with its
-position. If nothing changed, it sends no image, just a note saying so. A follow-up
+(ImageMagick: difference, gray, threshold 5 %, bounding box; this is Ophanim's
+`diff_union`, on the whole frame) and sends the diff: the new screenshot cut to exactly
+the box that changed, with its position. If nothing changed, it sends no image, just a note saying so. A follow-up
 about the same screen costs a small crop, not the whole picture again. To keep it from
 missing open things, the whole screen is sent again when the model's last full view is
 older than 5 minutes (`QUERY_SCREEN_FRESH`), and in every new session.
