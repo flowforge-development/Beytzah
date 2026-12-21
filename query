@@ -35,7 +35,8 @@ Settings (environment, or KEY=value lines in ~/.config/query/env):
   QUERY_VISION=openrouter/~deepseek/deepseek-flash-latest   model for asks that carry the screen
   QUERY_SCREEN=all             all (every monitor, side by side) | monitor (the one under the mouse) | window
   QUERY_SHOT=                  your own screenshot command, writing a PNG to {out} (see shot_cmd() in the code)
-  QUERY_SCREEN_FRESH=300       seconds a screen stays known: after that (and in a new session) send it whole
+  QUERY_SCREEN_FRESH=300       a screen ask after this many seconds (or in a new session) sends it whole
+                               (screenshots are only ever taken when you ask about the screen)
   QUERY_CWD=$HOME              where the agent works
   QUERY_STT_MODELS=cohere/transcribe-2-nano,elevenlabs/scribe-v3   transcribers (OpenRouter), tried in order
   QUERY_VOICE=en_US-lessac-medium   piper voice (in $QUERY_HOME/voices)

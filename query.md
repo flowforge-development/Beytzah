@@ -127,8 +127,11 @@ screen. After that, query diffs the new screenshot against the last one the mode
 `diff_union`, on the whole frame) and sends the diff: the new screenshot cut to exactly
 the box that changed, with its position. If nothing changed, it sends no image, just a note saying so. A follow-up
 about the same screen costs a small crop, not the whole picture again. To keep it from
-missing open things, the whole screen is sent again when the model's last full view is
-older than 5 minutes (`QUERY_SCREEN_FRESH`), and in every new session.
+missing open things, a screen ask sends the whole screen again when the model's last full
+view is older than 5 minutes (`QUERY_SCREEN_FRESH`), and in every new session.
+
+Query never looks at the screen on its own. A screenshot is taken only when you ask about
+the screen (or run `query look`): no background capture, no timer.
 
 Capture uses KDE's spectacle. On another desktop or OS, set `QUERY_SHOT` to your own
 command that writes a PNG to `{out}` (e.g. `grim {out}`, `gnome-screenshot -f {out}`,
