@@ -14,7 +14,7 @@ The name is Hebrew for *egg* — the box where we keep the good parts.
 ## Layout
 
 - repo root — the core, shared pieces (the table below)
-- `math/` — pure math/logic setups you can point any system at (`decay`; [`read`](math/read.md), the read framework for choosing between options with many tradeoffs: rank, exchange, add, decide)
+- `math/` — pure math/logic setups you can point any system at (`decay`; [`read`](math/read.md), the read framework for choosing between options with many tradeoffs: rank by weight, exchange into one unit, add, decide; recursive goals, and the flow formula for learning the weights from salience and ROI)
 - `Ben/` — Ben's personal components
 - `Damian/` — Damian's personal components
 

@@ -14,7 +14,10 @@ The parts have standard names, which helps when looking things up:
 
 | part | standard name |
 |---|---|
-| goals in an order of importance | **goal hierarchy**; **preemptive** or **lexicographic** priorities when a higher goal always wins |
+| goals with weights of importance | **goal hierarchy** with **cardinal weights**; when one goal always wins outright, **preemptive** or **lexicographic** priorities |
+| goals made of subgoals | a **goal tree**, **value tree**, or **objectives hierarchy** |
+| how much a goal is on your mind, from what happened before | **salience** |
+| weights learned from how things actually turned out | **learning from feedback**: online learning, multiplicative weights, a bandit / reinforcement-learning reward |
 | a "fine" line and a "too much" line for each goal | **aspiration level** and **tolerance**; aiming for "good enough" is **satisficing** |
 | turning every variable into one unit | a **common currency**; the unit chosen is the **numéraire** |
 | how many units of one thing are worth one unit of another | an **exchange rate**, **marginal rate of substitution**, or **shadow price** |
@@ -29,13 +32,29 @@ counts at all.
 
 ## The steps
 
-### R: Rank the goals
+### R: Rank the goals, with weights
 
-List what you want, most important first. Example: *don't wait a lot*, then *don't
-hurt the game*, then *don't spend money*.
+List what you want, most important first, and give each goal a **weight**: its share
+of what matters, as a percentage. Example: *don't wait a lot* 70 %, *don't hurt the
+game* 25 %, *don't spend money* 5 %.
 
-The order tells you which exchange rates have to be big. A higher goal's unit should
-be worth more than a lower goal's unit near the decision, or the order means nothing.
+**A rank is a weight, not just a position.** First, second and third say nothing about
+the distances between them, and the distances decide things:
+
+| goals in order | weights A | weights B |
+|---|---|---|
+| don't wait a lot | 50 % | 98 % |
+| don't hurt the game | 30 % | 1.9 % |
+| don't spend money | 20 % | 0.1 % |
+
+Both columns have the same order, but they make different decisions. Under A, a
+little money can outweigh a little waiting; under B it almost never can. Sometimes
+the gap between neighbours on the hierarchy is vast: in the worked example below,
+the wait mattered about 1000× more than the money. An order can't be compressed out
+of the weights; it is only their shadow. Write the weights.
+
+The weights set the exchange rates in the next step: a goal with a bigger weight
+makes its units cost more.
 
 ### E: Exchange everything into one unit
 
@@ -95,6 +114,69 @@ Before arguing about a rate, multiply it by 10 and divide it by 10. If the decis
 doesn't flip, the rate doesn't matter here and the choice is robust. A ×2 bias only
 changes anything when the two sides are within a factor of 2 of each other.
 
+## Goals are recursive
+
+A goal is made of subgoals, and the subgoals are real goals too, with their own
+weights. *Don't wait a lot* splits into *transcription is fast* and *the answer is
+fast*; *transcription is fast* splits again into *the request is quick* and *the
+audio is short*. The same R E A D applies at every level. It's a tree, and context
+decides which part of the tree you're standing in.
+
+A subgoal's weight is a share of its parent's, so a leaf's real weight is the product
+of the shares down its path:
+
+```text
+W(leaf) = share(root→a) × share(a→b) × … × share(→leaf)
+```
+
+If *don't wait* is 70 % of the top, and *transcription is fast* is 40 % of *don't
+wait*, then transcription speed carries 0.70 × 0.40 = 28 % of the whole decision.
+Every leaf's weight comes from the goals above it.
+
+Constraints are recursive too. A hard limit at any level (a deadline, "never delete
+the user's files") removes options before the weights are used, at that level and
+every level below it.
+
+## The flow formula: weights learned from what actually paid off
+
+People tune these weights by feel, from memory: what mattered last time, what hurt,
+what paid off. A program can do the same thing on purpose. Two signals set each
+goal's weight:
+
+1. **Salience.** How much the goal has been in play recently. Recent mentions,
+   decisions and outcomes count more than old ones. This is the
+   [decay](decay.md) accumulator: every event adds to the goals it touched, and old
+   events fade by a factor λ each step.
+2. **Return on investment (ROI).** What effort spent on a goal actually returned,
+   measured after the fact. A goal whose effort keeps paying off gains weight; one
+   that soaks up effort and returns little loses it.
+
+```text
+salience   s(g) = Σ over past events e touching g:  λ^(now − tₑ) · rₑ
+                  rₑ = the measured return of e (ROI), or 1 if only the mention is known
+
+share      share(g) = s(g) / Σ s(siblings of g)              a percentage among its siblings
+weight     W(leaf)  = Π share along the path from the root    (goals are recursive)
+
+choose     a* = argmax over allowed actions a of
+                Σ over leaves:  W(leaf) · gain_leaf(a)  −  Σ costs(a) in the common unit
+                allowed = every action that breaks no hard constraint at any level
+
+repeat     after every step: record what happened (rₑ), update s, re-solve
+```
+
+- **Cold start.** With no history yet, start from weights stated by hand (the R step),
+  and let history take over as evidence builds up. One way: count the hand weights as
+  a few pretend past events.
+- **Measuring the return is the hard part.** Salience alone only says what was on your
+  mind. It's the ROI that says what was worth it. Without honest return measurements,
+  this formula learns habits, not priorities.
+- **The aim.** An agent that can map the goals, subgoals and constraints of a task in
+  one pass, weighted from real outcomes, would spend its effort where it returns the
+  most, and skip what doesn't. That is the case for the flow formula. It hasn't been
+  built or tested yet: it's a design to try, and the first test is whether learned
+  weights beat hand-set ones on real tasks.
+
 ## Worked example: query's transcriber
 
 [query](../query.md) has to transcribe each spoken ask, either on this PC or in the
@@ -108,7 +190,8 @@ cloud. Measured on a Ryzen 5 2600:
 | CPU taken from a game | 50–100 core-seconds | none |
 | money | $0 | $0.0000083 per second of audio |
 
-**R.** Don't wait a lot, then don't hurt the game, then don't spend.
+**R.** Don't wait a lot, then don't hurt the game, then don't spend, with the money
+far below the other two. How far below turns out not to matter (see D).
 
 **E.** Seconds of waiting is the unit. Pricing a second of waiting at half a cent, the
 cloud's cost is 0.0000083 ÷ 0.005 = 0.0017 s per second of audio. A game loses
