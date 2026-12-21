@@ -14,7 +14,7 @@ The name is Hebrew for *egg* — the box where we keep the good parts.
 ## Layout
 
 - repo root — the core, shared pieces (the table below)
-- `math/` — pure math/logic setups you can point any system at (`decay`)
+- `math/` — pure math/logic setups you can point any system at (`decay`; [`read`](math/read.md), the read framework for choosing between options with many tradeoffs: rank, exchange, add, decide)
 - `Ben/` — Ben's personal components
 - `Damian/` — Damian's personal components
 
@@ -50,7 +50,7 @@ addcmd foo.py
 | `decay` | `math/decay.py` | exponential decay accumulator / leaky integrator: replay an event log into per-channel pass/fail weights and a signed ability offset; old raw events stay recorded, larger balances decay harder, per-channel λ. Used by gymlab. See [`math/decay.md`](math/decay.md) |
 | `reaper` | `reaper` | config-driven window rule log + open/close rules: plug any DE/system in with a `window_probe` command and per-rule `running`/`open`/`close` shell commands; log refreshes every 60 days (configurable). See [`reaper.md`](reaper.md) |
 | `locksmith` | `locksmith` | config-driven encryption with runtime-unlocked keys: generate a key with configured key software (age/rage/…), store the secret as obfuscated XOR shares, seal/open files and append/read jsonl message vaults; crypto tool, keys and vaults all in config. See [`locksmith.md`](locksmith.md) |
-| `query` | `query` | voice front door for an opencode agent: say "query", ask, say "query finished". Local wake word; transcription local (parakeet) or by OpenRouter's fastest provider, chosen per ask from measured wait, CPU load (gaming) and price, biased 2× toward free. The agent sizes every answer (simple / fog / lore), reads it aloud and shows a notification that never takes focus. "Look at my screen" attaches a screenshot and moves the session to DeepSeek, with a reminder every 30 min. Voice commands for sessions: "new session", "end session", "session status". Sessions are deleted when they end. See [`query.md`](query.md) |
+| `query` | `query` | voice front door for an opencode agent: say "query", ask, say "query finished". Local wake word; transcription by OpenRouter's fastest provider (cloud won every comparison: see the read framework). The agent sizes every answer (simple / fog / lore), reads it aloud and shows a notification that never takes focus. "Look at my screen" attaches a screenshot and moves the session to DeepSeek, with a reminder every 30 min. Voice commands for sessions: "new session", "end session", "session status". Sessions are deleted when they end. See [`query.md`](query.md) |
 | `fixpaths` | `fixpaths` | rewrite moved path prefixes across text files + symlinks: absolute (`/home/...`), home (`~/...`, `$HOME/...`, `${HOME}/...`, systemd `%h/...`), relative (`./...`, `../...`) and symlink targets; keeps style, dry-run default, `--write`, boundary-safe, skips VCS/binary/cache trees |
 
 ## Ophanim — the desktop body
