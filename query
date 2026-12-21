@@ -33,7 +33,9 @@ Settings (environment, or KEY=value lines in ~/.config/query/env):
   QUERY_AGENT=query            opencode agent
   QUERY_MODEL=                 override the agent's model (provider/model)
   QUERY_VISION=openrouter/~deepseek/deepseek-flash-latest   model for asks that carry the screen
-  QUERY_SCREEN=monitor         monitor (the one under the mouse) | all | window (the active one)
+  QUERY_SCREEN=all             all (every monitor, side by side) | monitor (the one under the mouse) | window
+  QUERY_SHOT=                  your own screenshot command, writing a PNG to {out} (see shot_cmd() in the code)
+  QUERY_SCREEN_FRESH=300       seconds a screen stays known: after that (and in a new session) send it whole
   QUERY_CWD=$HOME              where the agent works
   QUERY_STT_MODELS=cohere/transcribe-2-nano,elevenlabs/scribe-v3   transcribers (OpenRouter), tried in order
   QUERY_VOICE=en_US-lessac-medium   piper voice (in $QUERY_HOME/voices)
@@ -86,7 +88,8 @@ VOICES = QHOME / "voices"
 AGENT = E("QUERY_AGENT", "query")
 MODEL = E("QUERY_MODEL", "")
 VISION = E("QUERY_VISION", "openrouter/~deepseek/deepseek-flash-latest")
-SCREEN = E("QUERY_SCREEN", "monitor")
+SCREEN = E("QUERY_SCREEN", "all")
+SCREEN_FRESH = float(E("QUERY_SCREEN_FRESH", "300") or 300)
 CWD = os.path.expanduser(E("QUERY_CWD", str(HOME)))
 STT_MODELS = [m.strip() for m in E("QUERY_STT_MODELS", "cohere/transcribe-2-nano,elevenlabs/scribe-v3").split(",") if m.strip()]
 TAIL_S = 5.0                                 # a pause check reads only this much: the end phrase is there
@@ -184,33 +187,105 @@ class Overlay:
         self.id = None
 
 
-def screenshot():
-    """The screen as a PNG in the runtime dir (memory-backed, private). Returns the path or None."""
-    run = Path(os.environ.get("XDG_RUNTIME_DIR") or STATE) / "query"
-    run.mkdir(parents=True, exist_ok=True, mode=0o700)
-    out = run / f"screen-{int(time.time() * 1000)}.png"
-    if E("QUERY_TEST_SCREEN"):                 # test hook: a stand-in screenshot
-        shutil.copyfile(E("QUERY_TEST_SCREEN"), out)
-        return out
+# ── the screen ───────────────────────────────────────────────────────────────
+# Capture uses KDE's spectacle, every monitor in one image. Not on KDE, or not on Linux?
+# Swap in your own blend: set QUERY_SHOT to a command that writes the whole screen to
+# {out} as a PNG, e.g.
+#     QUERY_SHOT="grim {out}"                      wlroots (Sway, Hyprland)
+#     QUERY_SHOT="gnome-screenshot -f {out}"       GNOME
+#     QUERY_SHOT="screencapture -x {out}"          macOS
+# or edit shot_cmd(). The diff needs ImageMagick (`magick`); without it every screenshot
+# is sent whole.
+def shot_cmd(out):
+    if E("QUERY_SHOT"):
+        return [a.replace("{out}", str(out)) for a in E("QUERY_SHOT").split()]
     if shutil.which("spectacle"):
-        flag = {"all": "-f", "window": "-a"}.get(SCREEN, "-m")
-        cmd = ["spectacle", "-b", "-n", flag, "-o", str(out)]
-    elif shutil.which("grim"):
-        cmd = ["grim", str(out)]
-    elif shutil.which("gnome-screenshot"):
-        cmd = ["gnome-screenshot", "-f", str(out)] + (["-w"] if SCREEN == "window" else [])
+        flag = {"monitor": "-m", "window": "-a"}.get(SCREEN, "-f")
+        return ["spectacle", "-b", "-n", flag, "-o", str(out)]
+    if shutil.which("grim"):
+        return ["grim", str(out)]
+    if shutil.which("gnome-screenshot"):
+        return ["gnome-screenshot", "-f", str(out)] + (["-w"] if SCREEN == "window" else [])
+    return None
+
+
+def rundir():
+    run = Path(os.environ.get("XDG_RUNTIME_DIR") or STATE) / "query"      # memory-backed, private
+    run.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return run
+
+
+_test_shots = 0
+
+
+def screenshot():
+    """The screen now, as a PNG in the runtime dir. Returns its path, or None."""
+    global _test_shots
+    out = rundir() / f"screen-{int(time.time() * 1000)}.png"
+    if E("QUERY_TEST_SCREEN"):                 # test hook: stand-in screenshots, one per call, the last repeats
+        shots = E("QUERY_TEST_SCREEN").split(",")
+        shutil.copyfile(shots[min(_test_shots, len(shots) - 1)], out)
+        _test_shots += 1
     else:
-        log("screen: no spectacle, grim or gnome-screenshot")
-        return None
-    try:
-        subprocess.run(cmd, capture_output=True, timeout=20)
-    except (OSError, subprocess.SubprocessError) as e:
-        log(f"screen: {e}")
+        cmd = shot_cmd(out)
+        if not cmd:
+            log("screen: no spectacle, grim or gnome-screenshot, and no QUERY_SHOT")
+            return None
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"screen: {e}")
     if not out.exists() or out.stat().st_size == 0:
         log("screen: capture failed")
         return None
     out.chmod(0o600)
     return out
+
+
+def png_size(path):
+    b = path.read_bytes()[:24]
+    return (int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")) if b[:8] == b"\x89PNG\r\n\x1a\n" else None
+
+
+def changed_box(old, new, W, H):
+    """The box (x, y, w, h) around everything that changed between two screenshots, padded
+    30 px, or None. From Ophanim's diff_union: difference, gray, threshold 5 %, and the
+    bounding box of what is left. (Ophanim diffs each monitor apart because it acts on one;
+    query only needs the context, so the whole capture is one image and one crop.)"""
+    r = subprocess.run(["magick", str(old), str(new), "-compose", "difference", "-composite",
+                        "-colorspace", "gray", "-threshold", "5%", "-format", "%@", "info:"],
+                       capture_output=True, text=True, timeout=30)
+    m = re.match(r"(\d+)x(\d+)\+(\d+)\+(\d+)", r.stdout.strip())
+    if not m or int(m.group(1)) == 0 or int(m.group(2)) == 0:
+        return None
+    bw, bh, bx, by = map(int, m.groups())
+    x0, y0 = max(0, bx - 30), max(0, by - 30)
+    x1, y1 = min(W, bx + bw + 30), min(H, by + bh + 30)
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def screen_view(shot, seen):
+    """What to send for this screenshot, given the one the model last saw (a path, or None
+    when it is stale or the session is new). Returns (files, note): the whole screen, a crop
+    of what changed, or nothing if nothing changed."""
+    size = png_size(shot)
+    W, H = size or (0, 0)
+    whole = ("[Attached: a screenshot of my whole screen, taken just now"
+             + (f": {W}×{H} pixels, every monitor side by side" if size and SCREEN == "all" else "") + ".]")
+    if not (seen and seen.exists() and size and png_size(seen) == size and shutil.which("magick")):
+        return [shot], whole
+    box = changed_box(seen, shot, W, H)
+    if not box:
+        return [], "[My screen hasn't changed since the last screenshot.]"
+    x, y, w, h = box
+    crop = shot.with_name(shot.stem + "-diff.png")
+    subprocess.run(["magick", str(shot), "-crop", f"{w}x{h}+{x}+{y}", "+repage", str(crop)],
+                   capture_output=True, timeout=30)
+    if not crop.exists():
+        return [shot], whole
+    crop.chmod(0o600)
+    return [crop], (f"[Attached: only what changed on my screen since the last screenshot, cropped: "
+                    f"x {x}, y {y}, {w}×{h} of the {W}×{H} screen. Everything else is as it was.]")
 
 
 def esc(s):
@@ -370,6 +445,8 @@ class Agent:
         self.asks = 0
         self.proc = None
         self.saw = False           # a screenshot moved this session to the vision model, until it ends
+        self.seen = None           # the last screenshot the model saw (a PNG): the next is sent as a diff
+        self.seen_at = 0.0
         self.reminded = 0.0        # when the last "still on DeepSeek" was said (or the move happened)
         self.lock = threading.Lock()
 
@@ -412,7 +489,10 @@ class Agent:
         """Stop whatever is running and delete the session. Returns True if there was one."""
         self.cancel()
         with self.lock:
-            sid, self.session, self.asks, self.saw = self.session, None, 0, False
+            sid, self.session, self.asks, self.saw, seen = self.session, None, 0, False, self.seen
+            self.seen = None
+        if seen:
+            seen.unlink(missing_ok=True)
         if sid:
             ok = self._delete(sid)
             self._ledger(drop=sid) if ok else None
@@ -430,6 +510,7 @@ class Agent:
             p.terminate()
 
     def ask(self, text, image=None):
+        """image: (files, note) for an ask that carries the screen; files may be empty (unchanged)."""
         if self.session and not self.live():
             self.end()
         cmd = ["opencode", "run", "--agent", AGENT, "--format", "json", "--archived"]
@@ -443,8 +524,9 @@ class Agent:
         else:
             cmd += ["--title", "query: " + text[:60]]
         if image:
-            cmd += ["--file", str(image)]
-            text = "[Attached: a screenshot of my screen, taken just now.]\n" + text
+            for f in image[0]:
+                cmd += ["--file", str(f)]
+            text = image[1] + "\n" + text
         cmd += ["--", text]
         self.proc = subprocess.Popen(cmd, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         texts, err, session = [], "", None
@@ -563,15 +645,20 @@ def answer(text, agent, voice, overlay, chimed=False, look=None):
     look: True = attach the screen, None = attach it if the ask is about the screen."""
     if look is None:
         look = bool(SEES.search(text))
-    image = None
+    image, shot, temp = None, None, []
     if look:
         overlay.close()
-        image = screenshot()
-        if not image:
+        shot = screenshot()
+        if not shot:
             overlay.show("Query · failed", "Couldn't take a screenshot.", final=True, timeout=10000)
             if SPEAK:
                 voice.say("I couldn't see the screen.")
             return True
+        fresh = agent.live() and time.time() - agent.seen_at < SCREEN_FRESH
+        files, note = screen_view(shot, agent.seen if fresh else None)
+        image, temp = (files, note), [f for f in files if f != shot]       # crops; the shot is kept or dropped below
+        sent = sum(f.stat().st_size for f in files)
+        log(f"screen: {len(files)} image(s), {sent // 1024} KB · {note[1:60]}…")
     log(f"ask: {len(text)} chars" + (" + screen" if image else ""))
     vision = agent.on_vision(image)
     tag = f" · {model_name(VISION)}" if vision else ""
@@ -580,8 +667,17 @@ def answer(text, agent, voice, overlay, chimed=False, look=None):
     try:
         reply, err = agent.ask(text, image)
     finally:
-        if image:
-            image.unlink(missing_ok=True)
+        for f in temp:
+            f.unlink(missing_ok=True)
+    if image and reply and files and files[0] == shot:     # it saw the whole screen: the new baseline
+        if agent.seen:
+            agent.seen.unlink(missing_ok=True)
+        agent.seen = shot.replace(rundir() / f"seen-{os.getpid()}.png")
+        agent.seen_at = time.time()
+    elif image and reply and agent.seen:                 # it saw the changes: diff against now from here
+        shot.replace(agent.seen)
+    elif shot:
+        shot.unlink(missing_ok=True)
     if err == "cancelled":
         log("ask: cancelled")
         return False

@@ -109,14 +109,33 @@ model to `~/.config/opencode/opencode.json` and point `QUERY_VISION` at it:
 ```sh
 echo QUERY_VISION=openrouter/deepseek-flash-nitro >> ~/.config/query/env
 ```
- Every ask after it stays on DeepSeek until the
+
+Every ask after it stays on DeepSeek until the
 session ends: "new session" goes back to Nemotron. While it is on DeepSeek, every
 notification title says **DeepSeek**, and every 30 minutes (`QUERY_REMIND`, 0 = never)
 the voice says "Still on DeepSeek. Say new session to switch." That reminder is a fixed
 line on a timer in the listener, not a model call, and it waits until nothing else is
-talking. The screenshot is the monitor under the mouse (`QUERY_SCREEN=monitor|all|window`). It
-lives in `$XDG_RUNTIME_DIR` (memory, private to you) and is deleted once the answer
-is in. It does leave the machine: it goes to the vision model's provider.
+talking.
+
+The screenshot is one image of every monitor side by side (`QUERY_SCREEN=all`; or
+`monitor`, the one under the mouse, or `window`). Query only needs the context, so
+the whole screen is one picture.
+
+**Only what changed is sent again.** The first screen ask in a session sends the whole
+screen. After that, query diffs the new screenshot against the last one the model saw
+(ImageMagick: difference, gray, threshold 5 %, bounding box, padded 30 px; this is
+Ophanim's `diff_union`, on the whole frame) and sends one crop of what changed, with its
+position. If nothing changed, it sends no image, just a note saying so. A follow-up
+about the same screen costs a small crop, not the whole picture again. To keep it from
+missing open things, the whole screen is sent again when the model's last full view is
+older than 5 minutes (`QUERY_SCREEN_FRESH`), and in every new session.
+
+Capture uses KDE's spectacle. On another desktop or OS, set `QUERY_SHOT` to your own
+command that writes a PNG to `{out}` (e.g. `grim {out}`, `gnome-screenshot -f {out}`,
+`screencapture -x {out}`). The diff needs `magick`; without it every screenshot goes
+whole. Screenshots live in `$XDG_RUNTIME_DIR` (memory, private to you): crops are
+deleted once the answer is in, and the last full view is kept only until the session
+ends. They do leave the machine: they go to the vision model's provider.
 `query look [TEXT]` does the same from a terminal or a hotkey.
 
 Phrases that attach it: "my/the/this screen", "on screen", "see/read/share … screen",
