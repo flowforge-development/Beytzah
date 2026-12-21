@@ -8,8 +8,8 @@ whatever you are doing keeps going.
 ```
 "query" ── chime ── your ask ── "query finished" ── chime
    │                                                  │
-   └ keyword spotter (local, 3.3 MB)                  ├ ≤ 10 words: faster-whisper (local)
-                                                      └ > 10 words: OpenRouter STT, fastest provider
+   └ keyword spotter (local, 3.3 MB)                  ├ short, or a free CPU: parakeet (local)
+                                                      └ long, or a busy CPU: OpenRouter STT, fastest provider
                                                                        │
                                                                        ▼
                                           opencode run --agent query (Nemotron, or DeepSeek
@@ -21,29 +21,62 @@ whatever you are doing keeps going.
 | piece | where it runs |
 |---|---|
 | wake word, "query finished" spotter | this machine, always: nothing leaves it until you say "query" |
-| transcription | local for short asks, cloud for longer ones (below) |
+| transcription | local unless the ask is long or the CPU is busy (below) |
 | the answer | opencode agent `query`: Nemotron (free), DeepSeek after a screenshot |
 | the voice | this machine (piper) |
 
-## Transcription
+## Transcription: local or cloud
 
-Local whisper is quick for a few words and slow for many: on a six-core Ryzen 5 2600 it
-took 3.4 s for a 2 s ask and 28 s for a 31 s one. OpenRouter's transcription endpoint
-took 0.5 s and 1.2 s for the same two. So an ask over **10 words** (`QUERY_CLOUD_WORDS`;
-words are estimated from speaking time, about 2.5 a second) goes to the cloud, and a
-short one stays local. The same split covers the pause checks that listen for "query
-finished", which read only the last 5 seconds.
+Each transcription (the ask, and the pause checks that listen for "query finished") goes
+local or to the cloud by one rule. Local is **parakeet-110m** (sherpa-onnx, int8, 2
+threads, 108 MB). Cloud is OpenRouter's transcription endpoint, asked for its fastest
+provider (`provider.sort: "latency"`): `cohere/transcribe-2-nano`, then
+`elevenlabs/scribe-v3`, then local if both fail (`QUERY_STT_MODELS`).
 
-- Cloud models, tried in order (`QUERY_STT_MODELS`): `cohere/transcribe-2-nano` (the
-  fastest and cheapest tried, about 3 cents an hour of audio), then `elevenlabs/scribe-v3`.
-  If both fail, or there is no key, local whisper does it.
-- Each request asks OpenRouter for its fastest provider (`provider.sort: "latency"`).
-- No prompt is sent: in testing a prompt made Cohere four times slower, and it made
-  NVIDIA's transcriber answer the question instead of writing it down.
+**Both sides, counted in seconds of your waiting** (D = seconds of audio). Measured on a
+Ryzen 5 2600; "busy" means 8 of 12 threads loaded, standing in for a game:
+
+| | idle CPU | busy CPU |
+|---|---|---|
+| local wait | 0.0525·D + 0.00025·D² | 0.0855·D + 0.00007·D² |
+| CPU taken from the game, as machine-seconds | 0 | 0.175·D core-s ÷ 12 cores |
+| cloud wait | 0.37 + 0.027·D | same |
+| cloud price, as seconds | $0.0000083·D ÷ $0.005 a second | same |
+
+The money is converted at what a second of your waiting is worth (`QUERY_WAIT_VALUE`,
+$0.005, which is $18 an hour). The game's CPU is counted at one machine-second per second
+of waiting. The CPU load is read from `/proc/stat` over the ask itself, and the curves
+are blended between idle and busy by it.
+
+**Break-even** is the length where the two sides cost the same (one root of a quadratic).
+**Local keeps every ask up to 2 × break-even** (`QUERY_STT_BIAS`): that's the bias toward
+not spending. The cloud takes the rest.
+
+| CPU | break-even | local up to | local wait there | cloud wait there | spent per ask there |
+|---|---|---|---|---|---|
+| idle | 13.6 s | 27 s (about 60 words) | 1.6 s | 1.1 s | $0.00023 |
+| 40 % | 7.1 s | 14 s (about 30 words) | 1.2 s | 0.8 s | $0.00012 |
+| gaming (67 %+) | 5.2 s | 10 s (about 23 words) | 1.0 s | 0.65 s | $0.00009 |
+
+The most the bias costs you is half a second, at the switch point. Every real call rescales
+its side's curve: local by how long it took, cloud by its latency and the price in the
+reply. So the rule follows this machine and the network. `QUERY_STT=local` or `cloud`
+forces one side. The log line shows each decision:
+`stt: local · 18.0 s in 1.02s · cpu 8%, break-even 13.0 s × 2`.
+
+Why not whisper? `faster-whisper small.en` pads every ask to a 30 s window, so it never
+answers in under 2.4 s, even for three words. With a game running it took 15 to 31 s and
+50 to 100 core-seconds per ask. Moonshine-base was about as quick as parakeet but heard
+"query" as "weary", which breaks the end-phrase check. On four test asks, words wrong:
+whisper 1.6 %, cohere 1.6 %, moonshine 2.4 %, parakeet 4.2 %. Most of every model's
+misses were made-up names. On a quiet, noisy 18 s ask, parakeet wrote "rise in five" for
+"Ryzen 5" and got the rest right.
+
+- No prompt is sent to the cloud. In testing, a prompt made Cohere four times slower, and
+  it made NVIDIA's transcriber answer the question instead of writing it down.
 - The key is the OpenRouter key opencode already holds (or `$OPENROUTER_API_KEY`). It is
   read when a request is made and never written anywhere else.
-- Long asks leave the machine as audio, to OpenRouter and the transcription provider.
-  `QUERY_CLOUD_WORDS=9999` keeps every ask local.
+- Cloud asks leave the machine as audio, to OpenRouter and the transcription provider.
 
 ## Depth: simple · fog · lore
 
@@ -126,7 +159,7 @@ Saying "query" while it is answering cuts the answer off and starts a new ask.
 ## Set up
 
 ```sh
-query setup                  # venv + models in ~/.local/share/query (~600 MB)
+query setup                  # venv + models in ~/.local/share/query (~200 MB)
 ln -s "$PWD/agents/query.md" ~/.config/opencode/agents/query.md
 query doctor                 # every piece, exit 0 when ready
 query unit > ~/.config/systemd/user/query.service
@@ -135,8 +168,8 @@ journalctl --user -u query -f
 ```
 
 Settings are environment variables, or `KEY=value` lines in `~/.config/query/env`.
-`query -h` lists them: agent, model override, vision model, screenshot area, whisper
-size, the cloud-transcription word limit and models, voice, mic, wake sensitivity,
+`query -h` lists them: agent, model override, vision model, screenshot area, local or
+cloud transcription and its bias, the worth of a second, the cloud models, voice, mic, wake sensitivity,
 voice/notification/chime on or off, the DeepSeek reminder, session idle limit, quiet
 and length limits. `query doctor` also checks for the OpenRouter key.
 

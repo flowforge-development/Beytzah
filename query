@@ -25,7 +25,7 @@ commands, said after "query" (no "query finished" needed, they act at the pause)
   query say TEXT...       read TEXT aloud (voice check)
   query hush              stop the answer being read aloud right now
   query wake FILE.wav     run the wake/end spotter over a recording (tuning)
-  query setup             make the venv and fetch the models (~600 MB)
+  query setup             make the venv and fetch the models (~200 MB)
   query doctor            check every piece; exit 0 when ready
   query unit              print a systemd user unit for `query listen`
   query -h                this help
@@ -36,9 +36,9 @@ Settings (environment, or KEY=value lines in ~/.config/query/env):
   QUERY_VISION=openrouter/~deepseek/deepseek-flash-latest   model for asks that carry the screen
   QUERY_SCREEN=monitor         monitor (the one under the mouse) | all | window (the active one)
   QUERY_CWD=$HOME              where the agent works
-  QUERY_WHISPER=small.en       local faster-whisper model, for short asks and as the fallback
-  QUERY_CLOUD_WORDS=10         asks longer than this (estimated from speaking time) are transcribed in
-                               the cloud: OpenRouter, fastest provider (0 = always, 9999 = never)
+  QUERY_STT=auto               auto (per ask: see query.md, "Local or cloud") | local | cloud
+  QUERY_STT_BIAS=2             auto: local keeps asks up to BIAS × the break-even length
+  QUERY_WAIT_VALUE=0.005       auto: dollars a second of your waiting is worth
   QUERY_STT_MODELS=cohere/transcribe-2-nano,elevenlabs/scribe-v3   cloud transcribers, tried in order
   QUERY_VOICE=en_US-lessac-medium   piper voice (in $QUERY_HOME/voices)
   QUERY_SOURCE=                PulseAudio/PipeWire source (default: the default mic)
@@ -92,10 +92,13 @@ MODEL = E("QUERY_MODEL", "")
 VISION = E("QUERY_VISION", "openrouter/~deepseek/deepseek-flash-latest")
 SCREEN = E("QUERY_SCREEN", "monitor")
 CWD = os.path.expanduser(E("QUERY_CWD", str(HOME)))
-WHISPER = E("QUERY_WHISPER", "small.en")
-CLOUD_WORDS = float(E("QUERY_CLOUD_WORDS", "10") or 0)
+STT = E("QUERY_STT", "auto")
+BIAS = float(E("QUERY_STT_BIAS", "2") or 1)
+WAIT_VALUE = max(1e-6, float(E("QUERY_WAIT_VALUE", "0.005") or 0.005))
+ASR = QHOME / "asr"
+ASR_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2"
+ASR_FILES = ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
 STT_MODELS = [m.strip() for m in E("QUERY_STT_MODELS", "cohere/transcribe-2-nano,elevenlabs/scribe-v3").split(",") if m.strip()]
-WORDS_PER_S = 2.5                            # speaking rate: 10 words is about 4 s of voice
 TAIL_S = 5.0                                 # a pause check reads only this much: the end phrase is there
 VOICE = E("QUERY_VOICE", "en_US-lessac-medium")
 SOURCE = E("QUERY_SOURCE", "")
@@ -123,7 +126,8 @@ END = [w + " " + f for w in ("▁QU ER Y", "▁QU E ER Y", "▁QU E RY")
 WAKE_THRESHOLD, END_THRESHOLD, BOOST = 0.25, 0.20, 1.5
 
 # Transcript cleanup: the wake word that opens the ask and the end phrase that closes it.
-LEAD = re.compile(r"^\W*(?:hey\W+)?(?:query|queries|quarry|curry|kweri|theory|very|carry)\b[\s,.:;!?-]*", re.I)
+# The pre-roll can carry a word or two from before the wake word: up to three go with it.
+LEAD = re.compile(r"^\W*(?:[\w']+\W+){0,3}?(?:query|queries|quarry|curry|kweri|theory|very|carry)\b[\s,.:;!?-]*", re.I)
 # An ask about the screen. Loose on purpose: a needless screenshot costs one vision call,
 # a missed one gets an answer about nothing.
 SEES = re.compile(r"\b(?:(?:my|the|this|on|at|see|share|read)\s+(?:\w+\s+)?screen\b|screen ?shot|what am i looking at|what'?s on (?:my |the )?(?:screen|monitor|display))", re.I)
@@ -147,7 +151,7 @@ def in_venv():
 
 
 def reexec():
-    """Heavy commands run on the venv's python (sherpa-onnx, faster-whisper, piper)."""
+    """Heavy commands run on the venv's python (sherpa-onnx, piper)."""
     if not in_venv():
         if not VENV_PY.exists():
             die(2, f"not set up: run `query setup` (venv expected at {QHOME / 'venv'})")
@@ -509,7 +513,8 @@ class Agent:
 _S = r"(?:session|chat|conversation|context)"
 COMMANDS = [
     ("new", re.compile(rf"(?:start |open |make |begin )?(?:a )?(?:new|fresh|clean) {_S}|start (?:over|fresh|again)|reset(?: (?:the |this )?{_S})?|clear (?:the |this |my )?{_S}")),
-    ("end", re.compile(rf"(?:end|terminate|close|kill|stop|quit|exit|finish|delete|drop) (?:the |this |my |current )?{_S}")),
+    # "end" is often heard as "and", "then" or "in"; harmless, since a command is the whole ask
+    ("end", re.compile(rf"(?:end|and|then|in|terminate|close|kill|stop|quit|exit|finish|delete|drop) (?:the |this |my |current )?{_S}")),
     ("status", re.compile(rf"(?:{_S} )?status|(?:which|what) (?:model|session)(?: (?:is this|are you(?: using| on)?|is it))?|are you (?:still )?(?:on|using) deep ?seek")),
     ("stop", re.compile(r"stop|cancel|never ?mind|forget (?:it|that)|shut up|be quiet|quiet|hush|nothing")),
 ]
@@ -697,39 +702,134 @@ def openrouter_key():
         return None
 
 
-class Transcriber:
-    """Short asks: local faster-whisper. Longer ones (CLOUD_WORDS): OpenRouter's transcription
-    endpoint at its fastest provider, falling back down STT_MODELS and then to local."""
+class CpuLoad:
+    """How busy the machine is (all cores, 0..1) since the last mark: a game shows up here."""
+
+    @staticmethod
+    def _read():
+        try:
+            v = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+            return sum(v), v[3] + v[4]                 # total, idle + iowait
+        except (OSError, ValueError, IndexError):
+            return 0, 0
 
     def __init__(self):
-        self.m = None
+        self.mark()
+
+    def mark(self):
+        self.t0, self.i0 = self._read()
+
+    def since(self):
+        t, i = self._read()
+        dt = t - self.t0
+        return 0.0 if dt <= 0 else max(0.0, min(1.0, 1 - (i - self.i0) / dt))
+
+
+class Router:
+    """Local or cloud for one transcription, by its length D (seconds of audio) and how busy
+    the CPU is. Each side's cost is counted in seconds of your waiting:
+
+        local(D) = a·D + b·D²  (+ the game's share of the CPU it takes, when one is running)
+        cloud(D) = c0 + c1·D + price·D / WAIT_VALUE
+
+    They cross at the break-even length D*. Local takes every ask up to BIAS × D* (the bias
+    toward not spending), the cloud the rest. The curves were measured on a Ryzen 5 2600
+    (parakeet-110m on 2 threads; cohere/transcribe-2-nano at the fastest provider), and are
+    rescaled by what each real call takes here, so they follow the machine and the network.
+    "busy" was 8 of 12 threads loaded, standing in for a game."""
+    IDLE = (0.0525, 0.000246)       # local a, b at an idle CPU
+    BUSY = (0.0855, 0.0000744)      # … with 8 of 12 threads busy
+    BUSY_LOAD = 0.67
+    CPU_PER_S = 0.175               # core-seconds local takes per second of audio, under load
+    C0, C1 = 0.37, 0.027            # cloud: request overhead, seconds per second of audio
+    PRICE = 8.33e-6                 # dollars per second of audio (cohere nano); updated from replies
+
+    def __init__(self):
+        self.k_local = self.k_cloud = 1.0
+        self.price = self.PRICE
+        self.cores = os.cpu_count() or 4
+
+    @staticmethod
+    def busy(load):
+        return max(0.0, min(1.0, (load - 0.05) / (Router.BUSY_LOAD - 0.05)))
+
+    def local_s(self, d, load):
+        g = self.busy(load)
+        a = self.IDLE[0] + (self.BUSY[0] - self.IDLE[0]) * g
+        b = self.IDLE[1] + (self.BUSY[1] - self.IDLE[1]) * g
+        return self.k_local * (a * d + b * d * d)
+
+    def game_s(self, d, load):
+        """The CPU local takes from a running game, as machine-seconds: one counts as one second of waiting."""
+        return self.busy(load) * self.CPU_PER_S * d / self.cores
+
+    def cloud_s(self, d):
+        return self.k_cloud * (self.C0 + self.C1 * d) + self.price * d / WAIT_VALUE
+
+    def breakeven(self, load):
+        """D* where local(D) + game(D) = cloud(D): a quadratic, one positive root."""
+        g = self.busy(load)
+        a = self.k_local * (self.IDLE[0] + (self.BUSY[0] - self.IDLE[0]) * g) + g * self.CPU_PER_S / self.cores
+        b = self.k_local * (self.IDLE[1] + (self.BUSY[1] - self.IDLE[1]) * g)
+        B = a - self.k_cloud * self.C1 - self.price / WAIT_VALUE
+        C = -self.k_cloud * self.C0
+        return (-B + (B * B - 4 * b * C) ** 0.5) / (2 * b)
+
+    def cloud(self, d, load):
+        if STT in ("local", "cloud"):
+            return STT == "cloud"
+        return d > BIAS * self.breakeven(load)
+
+    def saw_local(self, d, load, took):
+        if d >= 1:
+            self.k_local = max(0.3, min(5.0, 0.7 * self.k_local + 0.3 * took / (self.local_s(d, load) / self.k_local)))
+
+    def saw_cloud(self, d, took, cost):
+        if d >= 1:
+            self.k_cloud = max(0.3, min(5.0, 0.7 * self.k_cloud + 0.3 * took / (self.C0 + self.C1 * d)))
+            if isinstance(cost, (int, float)) and cost > 0:
+                self.price = 0.7 * self.price + 0.3 * cost / d
+
+
+class Transcriber:
+    """Local parakeet-110m (sherpa-onnx; it hears "query", where moonshine heard "weary") or
+    OpenRouter's transcription endpoint at its fastest provider, chosen per call by the Router; the cloud falls back down STT_MODELS, then local."""
+
+    def __init__(self):
+        import sherpa_onnx
+        self.rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(ASR / ASR_FILES[0]), decoder=str(ASR / ASR_FILES[1]), joiner=str(ASR / ASR_FILES[2]),
+            tokens=str(ASR / ASR_FILES[3]), num_threads=2, model_type="nemo_transducer")
         self.lock = threading.Lock()
-        self.local()                           # loaded up front: short asks need it at once
+        self.router = Router()
+        self.load = CpuLoad()
 
-    def local(self):
-        if self.m is None:
-            from faster_whisper import WhisperModel
-            self.m = WhisperModel(WHISPER, device="cpu", compute_type="int8",
-                                  cpu_threads=max(2, (os.cpu_count() or 4) // 2))
-        return self.m
-
-    def __call__(self, pcm, cloud=False, final=False):
+    def __call__(self, pcm, final=False):
         import numpy as np
         pk = float(np.abs(pcm).max()) if len(pcm) else 0
         if pk > 0:
             pcm = pcm * min(30.0, 0.7 / pk)
+        d, load = len(pcm) / RATE, self.load.since()
         t0 = time.time()
-        if cloud:
-            text, model = self.cloud(pcm)
+        if self.router.cloud(d, load):
+            text, model, cost = self.cloud(pcm)
             if text is not None:
+                took = time.time() - t0
+                self.router.saw_cloud(d, took, cost)
                 if final:
-                    log(f"stt: {model} · {len(pcm) / RATE:.0f} s in {time.time() - t0:.1f}s")
+                    log(f"stt: {model} · {d:.1f} s in {took:.2f}s · {self.why(d, load)}")
                 return text
         with self.lock:
+            t1 = time.time()
             text = self._run(pcm)
+            took = time.time() - t1
+        self.router.saw_local(d, load, took)
         if final:
-            log(f"stt: local {WHISPER} · {len(pcm) / RATE:.0f} s in {time.time() - t0:.1f}s")
+            log(f"stt: local · {d:.1f} s in {took:.2f}s · {self.why(d, load)}")
         return text
+
+    def why(self, d, load):
+        return f"cpu {load:.0%}, break-even {self.router.breakeven(load):.1f} s × {BIAS:g}"
 
     def cloud(self, pcm):
         import base64
@@ -739,7 +839,7 @@ class Transcriber:
         key = openrouter_key()
         if not key:
             log("stt: no OpenRouter key, using local")
-            return None, None
+            return None, None, None
         buf = io.BytesIO()
         with wave.open(buf, "wb") as w:
             w.setnchannels(1)
@@ -757,16 +857,17 @@ class Transcriber:
                                                   "X-Title": "query"})
             try:
                 with urllib.request.urlopen(req, timeout=4 + len(pcm) / RATE / 8) as r:
-                    return json.load(r).get("text", "").strip(), model
+                    d = json.load(r)
+                return d.get("text", "").strip(), model, (d.get("usage") or {}).get("cost")
             except Exception as e:
                 log(f"stt: {model} failed ({str(e)[:80]})")
-        return None, None
+        return None, None, None
 
     def _run(self, pcm):
-        segs, _ = self.local().transcribe(pcm.astype("float32"), language="en", beam_size=3,
-                                          condition_on_previous_text=False,
-                                          initial_prompt="Query, what's the weather tomorrow? Query finished.")
-        return " ".join(s.text.strip() for s in segs).strip()
+        s = self.rec.create_stream()
+        s.accept_waveform(RATE, pcm.astype("float32"))
+        self.rec.decode_stream(s)
+        return s.result.text.strip()
 
 
 def ended(t):
@@ -782,7 +883,7 @@ def clean(t):
 
 def listen():
     import numpy as np
-    log(f"loading: spotter, whisper {WHISPER}, voice {VOICE}")
+    log(f"loading: spotter, parakeet, voice {VOICE}")
     spot = Spotters()
     stt = Transcriber()
     voice = Voice()
@@ -808,7 +909,7 @@ def listen():
     t_start = time.time()
     agc = AGC()
     floor = None
-    pre = []                       # the last 0.8 s: the ask can start right on the wake word
+    pre = []                       # the last 1.5 s: all of "query", so the transcriber hears where the ask starts
     mode = "idle"
     ask = []
     t_wake = t_voice = 0.0
@@ -840,13 +941,12 @@ def listen():
         """Close the ask and send it: text given = already transcribed."""
         nonlocal mode, ask
         pcm = np.concatenate(ask) if ask else np.zeros(0, "float32")
-        cloud = long_ask()
         ask, mode = [], "idle"
         spot.fresh("idle")
         chime(up=False)
         if text is None:
             overlay.show("Query · transcribing…", f"{len(pcm) / RATE:.0f} s of speech")
-        t = threading.Thread(target=lambda: deliver(stt(pcm, cloud=cloud, final=True) if text is None else text, reason),
+        t = threading.Thread(target=lambda: deliver(stt(pcm, final=True) if text is None else text, reason),
                              daemon=True)
         jobs.append(t)
         t.start()
@@ -862,15 +962,14 @@ def listen():
             say += f"\n\nHeard: <i>{esc(clean(heard))}</i>"
         overlay.show("Query", say, timeout=6000)
 
-    def long_ask():
-        """More than CLOUD_WORDS words, by speaking time: then the cloud transcribes it."""
-        return voiced * HOP / RATE * WORDS_PER_S > CLOUD_WORDS
-
-    def check(pcm, at, whole, cloud):
+    def check(pcm, at, whole):
         jobs.append(threading.current_thread())
         nonlocal checking
         try:
-            checks.append((at, stt(pcm, cloud=cloud), whole))
+            text = stt(pcm)
+            if E("QUERY_DEBUG"):
+                log(f"check ({len(pcm) / RATE:.1f} s{', whole' if whole else ''}): {text!r}")
+            checks.append((at, text, whole))
         finally:
             checking = False
 
@@ -899,7 +998,7 @@ def listen():
                     t_voice = now
             else:
                 pre.append(x)
-                del pre[:-8]
+                del pre[:-15]
             g, _ = agc(x)
             hit = spot.feed(mode, g)
             if hit == "QUERY_FINISHED" and mode == "ask":
@@ -912,6 +1011,7 @@ def listen():
                 chime(up=True)
                 overlay.show("Query · listening", "Ask, then say <b>query finished</b>.", timeout=0)
                 log("wake")
+                stt.load.mark()                 # the CPU load the router sees is this ask's
                 mode, ask, voiced = "ask", list(pre), 0
                 spot.fresh("ask")
                 t_wake = t_voice = now
@@ -938,7 +1038,7 @@ def listen():
                     checking, checked = True, t_voice
                     pcm = np.concatenate(ask)
                     whole = len(pcm) <= TAIL_S * RATE
-                    threading.Thread(target=check, args=(pcm[-int(TAIL_S * RATE):], t_voice, whole, long_ask()),
+                    threading.Thread(target=check, args=(pcm[-int(TAIL_S * RATE):], t_voice, whole),
                                      daemon=True).start()
                 if voiced < 3 and now - t_wake > 10:
                     drop("nothing heard")
@@ -992,7 +1092,7 @@ def cmd_setup():
             subprocess.run(["uv", "venv", "-q", str(QHOME / "venv")], check=True)
         else:
             subprocess.run([sys.executable, "-m", "venv", str(QHOME / "venv")], check=True)
-    pkgs = ["sherpa-onnx", "faster-whisper", "numpy", "piper-tts"]
+    pkgs = ["sherpa-onnx", "numpy", "piper-tts"]
     if shutil.which("uv"):
         subprocess.run(["uv", "pip", "install", "-q", "--python", str(VENV_PY), *pkgs], check=True)
     else:
@@ -1015,8 +1115,17 @@ def cmd_setup():
         print("fetching the voice (63 MB)…")
         for suffix in ("", ".json"):
             urllib.request.urlretrieve(VOICE_URL + suffix, VOICES / f"{VOICE}.onnx{suffix}")
-    print(f"fetching whisper {WHISPER}…")
-    subprocess.run([str(VENV_PY), "-c", f"from faster_whisper import WhisperModel; WhisperModel({WHISPER!r}, device='cpu', compute_type='int8')"], check=True)
+    if not all((ASR / f).exists() for f in ASR_FILES):
+        ASR.mkdir(parents=True, exist_ok=True)
+        tmp = QHOME / "asr.tar.bz2"
+        print("fetching the local transcriber, parakeet-110m (108 MB)…")
+        urllib.request.urlretrieve(ASR_URL, tmp)
+        with tarfile.open(tmp) as t:
+            for m in t.getmembers():
+                if Path(m.name).name in ASR_FILES:
+                    m.name = Path(m.name).name
+                    t.extract(m, ASR, filter="data")
+        tmp.unlink()
     print("ready. Agent file: agents/query.md (link it into ~/.config/opencode/agents/)")
     return 0
 
@@ -1037,6 +1146,7 @@ def cmd_doctor():
           "connect OpenRouter in opencode or set OPENROUTER_API_KEY; short asks still work locally")
     check("venv", VENV_PY.exists(), "query setup")
     check("wake model", all((KWS / f).exists() for f in KWS_FILES), "query setup")
+    check("local transcriber (parakeet)", all((ASR / f).exists() for f in ASR_FILES), "query setup")
     check(f"voice {VOICE}", (VOICES / f"{VOICE}.onnx").exists(), "query setup")
     oc = Path(os.path.expanduser(E("XDG_CONFIG_HOME", "~/.config"))) / "opencode"
     check(f"opencode agent '{AGENT}'", any((oc / d / f"{AGENT}.md").exists() for d in ("agents", "agent")),
