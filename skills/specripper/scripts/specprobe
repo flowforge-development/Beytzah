@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""specprobe — recursively collect the home system's hardware/software facts.
+
+Gathers CPU, memory, motherboard/BIOS, GPU, storage, network, display, power,
+thermals, PCI/USB and software/runtime facts into one JSON document plus a
+Markdown summary. Best-effort and read-only; it names what it could not probe
+so the agent asks the human instead of guessing.
+
+Usage:
+  specprobe [--json] [--out FILE] [--md FILE]
+  specprobe --project SLUG         write home-system.json/.md into the project work folder
+  specprobe -h
+
+The proposed component/system is modelled separately (proposed-system.json) from
+user answers and verified product pages; this probe only inventories the host.
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = 1
+
+
+def run(cmd: list[str], timeout: float = 8.0) -> str:
+    if not shutil.which(cmd[0]):
+        return ""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (p.stdout or "").strip() if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def read_text(path: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
+def read_sys(path: str) -> str:
+    return read_text(path)
+
+
+def resolve_home() -> Path:
+    override = os.environ.get("SPECRIPPER_HOME")
+    if override:
+        return Path(override).expanduser().resolve()
+    cfg = os.environ.get("SPECRIPPER_CONFIG")
+    base = Path(cfg).expanduser() if cfg else (Path.home() / ".config" / "specripper")
+    ptr = base / "home"
+    if ptr.exists():
+        try:
+            line = ptr.read_text(encoding="utf-8").strip()
+            if line:
+                return Path(line).expanduser().resolve()
+        except OSError:
+            pass
+    return Path.home() / "specripper"
+
+
+def parse_os_release() -> dict:
+    out = {}
+    txt = read_text("/etc/os-release")
+    for line in txt.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v.strip().strip('"')
+    return out
+
+
+def probe_platform() -> dict:
+    osr = parse_os_release()
+    sysname = platform.system()
+    return {
+        "system": sysname,
+        "distro": osr.get("PRETTY_NAME") or osr.get("NAME") or "",
+        "distro_id": osr.get("ID") or "",
+        "distro_version": osr.get("VERSION_ID") or "",
+        "kernel": platform.release(),
+        "kernel_version": platform.version(),
+        "arch": platform.machine(),
+        "hostname": socket.gethostname(),
+        "desktop": os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "",
+        "session_type": os.environ.get("XDG_SESSION_TYPE") or "",
+        "container": bool(Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+                          or "docker" in read_text("/proc/1/cgroup").lower()
+                          or "lxc" in read_text("/proc/1/cgroup").lower()),
+    }
+
+
+def _lscpu_map() -> dict:
+    txt = run(["lscpu", "-J"])
+    if not txt:
+        return {}
+    try:
+        obj = json.loads(txt)
+        return {str(item.get("field", "")).rstrip(":"): str(item.get("data", "")).strip()
+                for item in obj.get("lscpu", [])}
+    except Exception:
+        return {}
+
+
+def _cache_from_sys() -> dict:
+    out = {}
+    try:
+        for idx in sorted(Path("/sys/devices/system/cpu/cpu0/cache").glob("index*")):
+            level = read_sys(str(idx / "level"))
+            typ = read_sys(str(idx / "type"))
+            size = read_sys(str(idx / "size"))
+            if level and size:
+                key = f"L{level}{typ[:1].lower()}" if typ else f"L{level}"
+                out[key] = size
+    except Exception:
+        pass
+    return out
+
+
+def probe_cpu() -> dict:
+    sysname = platform.system()
+    info: dict = {}
+    if sysname == "Linux":
+        m = _lscpu_map()
+        if m:
+            info.update({
+                "model": m.get("Model name", ""),
+                "vendor": m.get("Vendor ID", ""),
+                "architecture": m.get("Architecture", ""),
+                "logical_cpus": _int(m.get("CPU(s)")),
+                "online_cpus": m.get("On-line CPU(s) list", ""),
+                "sockets": _int(m.get("Socket(s)")),
+                "cores_per_socket": _int(m.get("Core(s) per socket")),
+                "threads_per_core": _int(m.get("Thread(s) per core")),
+                "max_mhz": _float(m.get("CPU max MHz")),
+                "min_mhz": _float(m.get("CPU min MHz")),
+                "virtualization": m.get("Virtualization", ""),
+                "l1d_cache": m.get("L1d cache") or m.get("L1d", ""),
+                "l1i_cache": m.get("L1i cache") or m.get("L1i", ""),
+                "l2_cache": m.get("L2 cache") or m.get("L2", ""),
+                "l3_cache": m.get("L3 cache") or m.get("L3", ""),
+                "numa_nodes": _int(m.get("NUMA node(s)")),
+                "flags": _interesting_flags(m.get("Flags", "")),
+            })
+        if not info.get("model"):
+            # /proc/cpuinfo fallback
+            ci = read_text("/proc/cpuinfo")
+            models = re.findall(r"^model name\s*:\s*(.+)$", ci, re.M)
+            if models:
+                info["model"] = models[0].strip()
+                info["logical_cpus"] = len(models)
+            info.setdefault("architecture", platform.machine())
+            if not info.get("l3_cache"):
+                info.update(_cache_from_sys())
+    elif sysname == "Darwin":
+        info = {
+            "model": run(["sysctl", "-n", "machdep.cpu.brand_string"]) or run(["sysctl", "-n", "hw.model"]),
+            "architecture": platform.machine(),
+            "logical_cpus": _int(run(["sysctl", "-n", "hw.ncpu"])),
+            "cores_per_socket": _int(run(["sysctl", "-n", "hw.physicalcpu"])),
+            "sockets": 1,
+            "threads_per_core": None,
+            "l2_cache": run(["sysctl", "-n", "hw.l2cachesize"]),
+            "l3_cache": run(["sysctl", "-n", "hw.l3cachesize"]),
+        }
+    elif sysname == "Windows":
+        ps = ("Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,"
+              "MaxClockSpeed | ConvertTo-Json -Compress")
+        txt = run(["powershell", "-NoProfile", "-Command", ps])
+        try:
+            rows = json.loads(txt)
+            if isinstance(rows, dict):
+                rows = [rows]
+            if rows:
+                r = rows[0]
+                info = {"model": r.get("Name"), "architecture": platform.machine(),
+                        "logical_cpus": r.get("NumberOfLogicalProcessors"),
+                        "cores_per_socket": r.get("NumberOfCores"),
+                        "sockets": len(rows), "max_mhz": r.get("MaxClockSpeed")}
+        except Exception:
+            pass
+    info["logical_cpus"] = info.get("logical_cpus")
+    info["cores"] = (info.get("cores_per_socket") or 0) * (info.get("sockets") or 0) if info.get("cores_per_socket") else None
+    return info
+
+
+def _interesting_flags(flags: str) -> list[str]:
+    wanted = ["aes", "avx", "avx2", "avx512f", "vmx", "svm", "fma", "sse4_2", "sha_ni"]
+    have = set(flags.split())
+    return [w for w in wanted if w in have]
+
+
+def _int(v):
+    try:
+        return int(str(v).strip())
+    except Exception:
+        return None
+
+
+def _float(v):
+    try:
+        return float(str(v).strip())
+    except Exception:
+        return None
+
+
+def probe_memory() -> dict:
+    sysname = platform.system()
+    out: dict = {}
+    if sysname == "Linux":
+        mi = {}
+        for line in read_text("/proc/meminfo").splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                m = re.search(r"(\d+)", v)
+                if m:
+                    mi[k.strip()] = int(m.group(1)) * 1024
+        if mi:
+            out = {
+                "total_bytes": mi.get("MemTotal"),
+                "total_gb": round(mi.get("MemTotal", 0) / 1e9, 2) if mi.get("MemTotal") else None,
+                "available_gb": round(mi.get("MemAvailable", 0) / 1e9, 2) if mi.get("MemAvailable") else None,
+                "swap_gb": round(mi.get("SwapTotal", 0) / 1e9, 2) if mi.get("SwapTotal") else None,
+            }
+        # RAM type/speed/slots are not in /proc/meminfo; try dmidecode only if readable.
+        dmi = run(["dmidecode", "-t", "memory"], timeout=5)
+        if dmi:
+            speeds = [int(x) for x in re.findall(r"Speed:\s*(\d+)\s*MT/s", dmi) if x.isdigit()]
+            types = sorted(set(re.findall(r"Type:\s*(DDR\d)", dmi)))
+            out["dmi"] = {"types": types, "speeds_mt_s": [x for x in speeds if x > 0],
+                          "slots": len(re.findall(r"Memory Device", dmi))}
+    elif sysname == "Darwin":
+        mem = _int(run(["sysctl", "-n", "hw.memsize"]))
+        out = {"total_bytes": mem, "total_gb": round(mem / 1e9, 2) if mem else None}
+    elif sysname == "Windows":
+        ps = ("Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity,Speed,MemoryType,DeviceLocator | "
+              "ConvertTo-Json -Compress")
+        txt = run(["powershell", "-NoProfile", "-Command", ps])
+        try:
+            rows = json.loads(txt)
+            if isinstance(rows, dict):
+                rows = [rows]
+            total = sum(int(r.get("Capacity") or 0) for r in rows)
+            out = {
+                "total_bytes": total,
+                "total_gb": round(total / 1e9, 2) if total else None,
+                "modules": [{"capacity_gb": round(int(r.get("Capacity") or 0) / 1e9, 1),
+                             "speed_mt_s": r.get("Speed"), "type": r.get("MemoryType"),
+                             "slot": r.get("DeviceLocator")} for r in rows],
+            }
+        except Exception:
+            pass
+    return out
+
+
+def probe_motherboard() -> dict:
+    if platform.system() != "Linux":
+        return {}
+    keys = {
+        "sys_vendor": "sys_vendor", "product_name": "product_name", "product_version": "product_version",
+        "board_vendor": "board_vendor", "board_name": "board_name", "board_version": "board_version",
+        "bios_vendor": "bios_vendor", "bios_version": "bios_version", "bios_date": "bios_date",
+    }
+    out = {}
+    for f, k in keys.items():
+        v = read_sys(f"/sys/devices/virtual/dmi/id/{f}")
+        if v:
+            out[k] = v
+    return out
+
+
+def probe_gpu() -> list[dict]:
+    gpus = []
+    lspci = run(["lspci", "-nn"])
+    for line in lspci.splitlines():
+        if re.search(r"\b(vga compatible controller|3d controller|display controller)\b", line, re.I):
+            gpus.append({"bus": line.split()[0], "description": line.strip()})
+    ns = run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version,pci.bus_id",
+              "--format=csv,noheader,nounits"])
+    if ns:
+        for i, line in enumerate(ns.splitlines()):
+            parts = [p.strip() for p in line.split(",")]
+            item = {"vendor": "NVIDIA", "name": parts[0] if parts else "",
+                    "vram": (parts[1] + " MiB") if len(parts) > 1 else "",
+                    "driver": parts[2] if len(parts) > 2 else "",
+                    "bus": parts[3] if len(parts) > 3 else ""}
+            if i < len(gpus):
+                gpus[i].update(item)
+            else:
+                gpus.append(item)
+    return gpus
+
+
+def _storage_type(node: dict) -> str:
+    tran = (node.get("tran") or "").lower()
+    rota = node.get("rota")
+    if tran == "nvme":
+        return "nvme"
+    if rota is False or rota == "0":
+        return "ssd"
+    if rota is True or rota == "1":
+        return "hdd"
+    return tran or "unknown"
+
+
+def probe_storage() -> list[dict]:
+    txt = run(["lsblk", "-J", "-b", "-o", "NAME,MODEL,SIZE,TYPE,TRAN,ROTA,MOUNTPOINTS,FSTYPE"])
+    out = []
+    if txt:
+        try:
+            obj = json.loads(txt)
+            for dev in obj.get("blockdevices", []):
+                if dev.get("type") != "disk":
+                    continue
+                size = _int(dev.get("size")) or 0
+                mounts = []
+                for child in dev.get("children", []) or []:
+                    for mp in child.get("mountpoints") or []:
+                        if mp:
+                            mounts.append(mp)
+                    for grand in child.get("children", []) or []:
+                        for mp in grand.get("mountpoints") or []:
+                            if mp:
+                                mounts.append(mp)
+                out.append({
+                    "name": dev.get("name"),
+                    "model": (dev.get("model") or "").strip(),
+                    "size_bytes": size,
+                    "size_gb": round(size / 1e9, 1) if size else None,
+                    "type": _storage_type(dev),
+                    "transport": dev.get("tran") or "",
+                    "rotational": dev.get("rota"),
+                    "mountpoints": mounts,
+                })
+            return out
+        except Exception:
+            pass
+    if platform.system() == "Darwin":
+        txt = run(["diskutil", "list", "-plist"])
+        # keep simple; avoid plist dependency
+        return [{"note": "diskutil available; inspect manually if needed"}] if txt else []
+    if platform.system() == "Windows":
+        ps = ("Get-PhysicalDisk | Select-Object FriendlyName,MediaType,Size,BusType | ConvertTo-Json -Compress")
+        txt = run(["powershell", "-NoProfile", "-Command", ps])
+        try:
+            rows = json.loads(txt)
+            if isinstance(rows, dict):
+                rows = [rows]
+            for r in rows:
+                out.append({"name": r.get("FriendlyName"), "model": r.get("FriendlyName"),
+                            "size_bytes": int(r.get("Size") or 0),
+                            "size_gb": round(int(r.get("Size") or 0) / 1e9, 1),
+                            "type": (r.get("MediaType") or "").lower(), "transport": r.get("BusType") or ""})
+        except Exception:
+            pass
+    return out
+
+
+def probe_network() -> list[dict]:
+    out = []
+    base = Path("/sys/class/net")
+    if base.is_dir():
+        for p in sorted(base.iterdir()):
+            name = p.name
+            if name == "lo":
+                continue
+            speed = read_sys(str(p / "speed"))
+            out.append({
+                "interface": name,
+                "mac": read_sys(str(p / "address")),
+                "state": read_sys(str(p / "operstate")),
+                "speed_mbps": _int(speed) if speed and speed.isdigit() else None,
+                "wireless": (p / "wireless").exists() or (p / "phy80211").exists(),
+            })
+    return out
+
+
+def probe_display() -> list[dict]:
+    out = []
+    drm = Path("/sys/class/drm")
+    if drm.is_dir():
+        for conn in sorted(drm.glob("card*-*")):
+            status = read_sys(str(conn / "status"))
+            if status == "connected":
+                modes = read_sys(str(conn / "modes")).splitlines()
+                out.append({
+                    "connector": conn.name,
+                    "status": status,
+                    "modes": modes[:6],
+                })
+    xr = run(["xrandr", "--query"])
+    if xr:
+        for line in xr.splitlines():
+            m = re.match(r"^(\S+)\s+connected(?:\s+primary)?\s+(\d+x\d+\+\d+\+\d+)", line)
+            if m:
+                for item in out:
+                    if item["connector"].endswith(m.group(1)):
+                        item["current_geometry"] = m.group(2)
+    return out
+
+
+def probe_power() -> dict:
+    out = {"battery_present": False}
+    base = Path("/sys/class/power_supply")
+    if base.is_dir():
+        for p in base.iterdir():
+            typ = read_sys(str(p / "type"))
+            if typ == "Battery":
+                out["battery_present"] = True
+                out["battery"] = {
+                    "name": p.name,
+                    "capacity_percent": _int(read_sys(str(p / "capacity"))),
+                    "status": read_sys(str(p / "status")),
+                    "energy_full": read_sys(str(p / "energy_full")),
+                    "energy_full_design": read_sys(str(p / "energy_full_design")),
+                }
+            elif typ in ("Mains", "USB", "AC"):
+                out.setdefault("ac_online", []).append({
+                    "name": p.name, "online": read_sys(str(p / "online"))
+                })
+    out["psu"] = "unknown (not exposed by OS; read the PSU label or receipt)"
+    return out
+
+
+def probe_thermals() -> dict:
+    out = {"thermal_zones": [], "hwmon": []}
+    base = Path("/sys/class/thermal")
+    if base.is_dir():
+        for z in sorted(base.glob("thermal_zone*")):
+            temp = _int(read_sys(str(z / "temp")))
+            out["thermal_zones"].append({
+                "name": read_sys(str(z / "type")),
+                "celsius": round(temp / 1000, 1) if temp is not None else None,
+            })
+    hbase = Path("/sys/class/hwmon")
+    if hbase.is_dir():
+        for h in sorted(hbase.glob("hwmon*")):
+            name = read_sys(str(h / "name"))
+            temps = {}
+            for f in sorted(h.glob("temp*_input")):
+                val = _int(read_sys(str(f)))
+                if val is not None:
+                    temps[f.stem] = round(val / 1000, 1)
+            if temps:
+                out["hwmon"].append({"name": name, "celsius": temps})
+    return out
+
+
+def probe_pci_usb() -> dict:
+    pci = []
+    for line in run(["lspci", "-nn"]).splitlines():
+        if line.strip():
+            pci.append(line.strip())
+    usb = [line.strip() for line in run(["lsusb"]).splitlines() if line.strip()]
+    return {"pci_count": len(pci), "pci_sample": pci[:60], "usb": usb[:40]}
+
+
+def probe_software() -> dict:
+    out = {
+        "python": platform.python_version(),
+        "node": (run(["node", "--version"]) or "").lstrip("v") or None,
+        "git": run(["git", "--version"]) or None,
+        "shell": os.environ.get("SHELL") or "",
+        "package_managers": [c for c in ("apt", "dnf", "pacman", "zypper", "nix", "brew",
+                                         "winget", "choco", "scoop") if shutil.which(c)],
+        "opencode": run(["opencode", "--version"]) or None,
+        "toolchain": {
+            "gcc": run(["gcc", "--version"]).splitlines()[0] if shutil.which("gcc") else None,
+            "clang": run(["clang", "--version"]).splitlines()[0] if shutil.which("clang") else None,
+            "rustc": run(["rustc", "--version"]) or None,
+            "cargo": run(["cargo", "--version"]) or None,
+            "go": run(["go", "version"]) or None,
+        },
+    }
+    return out
+
+
+def probe_runtime() -> dict:
+    out = {}
+    try:
+        la = os.getloadavg()
+        out["loadavg"] = [round(x, 2) for x in la]
+    except Exception:
+        pass
+    up = read_sys("/proc/uptime")
+    if up:
+        try:
+            out["uptime_seconds"] = int(float(up.split()[0]))
+        except Exception:
+            pass
+    return out
+
+
+def collect() -> dict:
+    unknown = [
+        "PSU model/wattage and age: not exposed by the OS; read the PSU label or invoice.",
+        "Case model, fan layout, cooler height/radiator clearance: measure or read the case/manual.",
+        "RAM type/speed/slots/dual-channel and XMP/EXPO state may need root (dmidecode) or BIOS inspection.",
+        "BIOS settings (Resizable BAR, PCIe generation, power limits, fan curves) are not probed.",
+        "Motherboard slot/lane sharing and manual limits: check the board manual for the exact model.",
+        "Monitor resolution/refresh/VRR on Wayland may need compositor settings if xrandr is unavailable.",
+        "For software/dependency projects, project stack/runtime/license/network constraints must come from the project.",
+    ]
+    data = {
+        "schema": SCHEMA,
+        "role": "home",
+        "collected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "platform": probe_platform(),
+        "cpu": probe_cpu(),
+        "memory": probe_memory(),
+        "motherboard": probe_motherboard(),
+        "gpu": probe_gpu(),
+        "storage": probe_storage(),
+        "network": probe_network(),
+        "display": probe_display(),
+        "power": probe_power(),
+        "thermals": probe_thermals(),
+        "pci_usb": probe_pci_usb(),
+        "software": probe_software(),
+        "runtime": probe_runtime(),
+        "unknowns": unknown,
+    }
+    return data
+
+
+def to_markdown(d: dict) -> str:
+    p = d.get("platform", {})
+    cpu = d.get("cpu", {})
+    mem = d.get("memory", {})
+    mb = d.get("motherboard", {})
+    lines = [
+        f"# Home system — {d.get('collected_at', '')}",
+        "",
+        "## Platform",
+        "",
+        f"- OS: {p.get('distro') or p.get('system')} ({p.get('kernel')}) · {p.get('arch')}",
+        f"- Desktop/session: {p.get('desktop') or '?'} / {p.get('session_type') or '?'}",
+        f"- Host: {p.get('hostname')} · container={p.get('container')}",
+        "",
+        "## CPU",
+        "",
+    ]
+    if cpu.get("model"):
+        lines.append(f"- {cpu.get('model')}")
+    lines += [
+        f"- cores/sockets: {cpu.get('cores_per_socket')} × {cpu.get('sockets')} sockets · "
+        f"threads/core {cpu.get('threads_per_core')} · logical {cpu.get('logical_cpus')}",
+        f"- max clock: {cpu.get('max_mhz')} MHz · caches: L1d {cpu.get('l1d_cache') or '?'} / "
+        f"L1i {cpu.get('l1i_cache') or '?'} / L2 {cpu.get('l2_cache') or '?'} / L3 {cpu.get('l3_cache') or '?'}",
+        "",
+        "## Memory",
+        "",
+        f"- total: {mem.get('total_gb')} GB · available: {mem.get('available_gb')} GB · swap: {mem.get('swap_gb')} GB",
+        "",
+        "## Motherboard / firmware",
+        "",
+        f"- board: {mb.get('board_vendor', '')} {mb.get('board_name', '')}".strip(),
+        f"- system: {mb.get('sys_vendor', '')} {mb.get('product_name', '')}".strip(),
+        f"- BIOS: {mb.get('bios_version', '')} ({mb.get('bios_date', '')})",
+        "",
+        "## GPU",
+        "",
+    ]
+    if d.get("gpu"):
+        for g in d["gpu"]:
+            extra = " · ".join(x for x in [g.get("name", ""), g.get("vram", ""), g.get("driver", "")] if x)
+            lines.append(f"- {g.get('description', '')}" + (f" (`{extra}`)" if extra else ""))
+    else:
+        lines.append("- (none detected / not probed)")
+    lines += ["", "## Storage", ""]
+    for s in d.get("storage", []):
+        mp = ", ".join(s.get("mountpoints") or [])
+        lines.append(f"- {s.get('name')}: {s.get('model', '?')} — {s.get('size_gb')} GB, {s.get('type')} "
+                     f"({s.get('transport', '?')})" + (f" · mounts: {mp}" if mp else ""))
+    if not d.get("storage"):
+        lines.append("- (not probed)")
+    lines += ["", "## Display / network / power", ""]
+    for disp in d.get("display", []):
+        lines.append(f"- display: {disp.get('connector')} connected" +
+                     (f" · {disp.get('current_geometry')}" if disp.get("current_geometry") else "") +
+                     (f" · modes {', '.join(disp.get('modes', [])[:3])}" if disp.get("modes") else ""))
+    for net in d.get("network", []):
+        lines.append(f"- net: {net.get('interface')} state={net.get('state')} speed={net.get('speed_mbps')} Mbps "
+                     f"wireless={net.get('wireless')}")
+    pw = d.get("power", {})
+    lines.append(f"- power: battery_present={pw.get('battery_present')} · PSU={pw.get('psu')}")
+    lines += ["", "## Software / runtime", ""]
+    sw = d.get("software", {})
+    lines.append(f"- python {sw.get('python')} · node {sw.get('node')} · git {sw.get('git')}")
+    lines.append(f"- package managers: {', '.join(sw.get('package_managers') or []) or '?'}")
+    lines.append(f"- tools: {', '.join(f'{k}={v}' for k, v in (sw.get('toolchain') or {}).items() if v) or '?'}")
+    lines.append(f"- runtime: {d.get('runtime', {})}")
+    lines += ["", "## Unknowns / ask the human or verify", ""]
+    for u in d.get("unknowns", []):
+        lines.append(f"- {u}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str]) -> int:
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if not argv and not as_json:
+        print(__doc__.strip())
+        return 0
+    project = None
+    out_file = None
+    md_file = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--project" and i + 1 < len(argv):
+            project = argv[i + 1]; i += 2
+        elif a.startswith("--project="):
+            project = a.split("=", 1)[1]; i += 1
+        elif a == "--out" and i + 1 < len(argv):
+            out_file = argv[i + 1]; i += 2
+        elif a == "--md" and i + 1 < len(argv):
+            md_file = argv[i + 1]; i += 2
+        else:
+            print(f"specprobe: unknown argument: {a}", file=sys.stderr)
+            return 1
+    data = collect()
+    md = to_markdown(data)
+    if project:
+        home = resolve_home()
+        wd = home / "work" / project
+        if not wd.is_dir():
+            if as_json:
+                print(json.dumps({"ok": False, "error": "no_match", "msg": f"no project workdir: {wd}"}))
+            else:
+                print(f"specprobe: no project workdir: {wd} (run `specripper project new {project} ...`)", file=sys.stderr)
+            return 3
+        (wd / "home-system.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        (wd / "home-system.md").write_text(md, encoding="utf-8")
+        if as_json:
+            print(json.dumps({"ok": True, "paths": [str(wd / "home-system.json"), str(wd / "home-system.md")]}))
+        else:
+            print(f"wrote {wd / 'home-system.json'}\nwrote {wd / 'home-system.md'}")
+        return 0
+    if out_file:
+        Path(out_file).expanduser().write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if md_file:
+        Path(md_file).expanduser().write_text(md, encoding="utf-8")
+    if as_json:
+        print(json.dumps({"ok": True, "data": data}, ensure_ascii=False))
+    else:
+        print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

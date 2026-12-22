@@ -24,6 +24,9 @@ Screen: `DVI-D-1 0,30 1680x1050` · `HDMI-A-1 1680,0 1920x1080`. Global layout
 pixels, client geometry, no shadow. `wm under` = topmost, not newest.
 Attention = pointer's monitor.
 
+Web research: `ofan pw search|page|hunt` (Playwright, headless; read-only, no pointer moves).
+Read the console log it returns/saves; details in `pwright -h` and `skills/specripper/SKILL.md`.
+
 Rules: click the visible target (keys are text only, chords refused); no press
 without an observation (`tap` does aim→observe→press, bare points need
 `--confirm`); never invent media (use the app's own picker, generation only if

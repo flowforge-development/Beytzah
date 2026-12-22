@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""pwright — Playwright browser mode for Ophanim: search and read real pages.
+
+Structured text first, pixels last, same as Ophanim. Headless Chromium opens
+search results and product/spec pages, returns links, page facts (JSON-LD offers,
+meta price, text) and the browser console log. It never buys anything.
+
+  pwright search QUERY [--max N] [--site DOMAIN ...] [--engine auto|ddg|bing] [--json]
+  pwright page URL [--out DIR] [--text-limit N] [--json]
+  pwright hunt QUERY [--max N] [--visit K] [--site DOMAIN ...] [--out DIR] [--json]
+  pwright -h
+
+`hunt` = search + visit top results + save JSON/text/links/console under --out
+(use the project's `research/` folder). `--json` prints one envelope:
+  {"ok":true,"verb":"playwright","data":{...}}
+Always read the returned console log (or saved console.log): it is part of the evidence.
+
+Playwright is resolved from the current Python, SPECRIPPER_PLAYWRIGHT_PY, or the
+Cannon venv on this machine. To install elsewhere:
+  python3 -m pip install playwright && playwright install chromium
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from datetime import datetime, timezone
+from pathlib import Path
+
+_orig_argv = list(sys.argv[1:])
+_blocked_urls = set()
+
+
+def _json_requested() -> bool:
+    return "--json" in _orig_argv
+
+
+def _die(code: int, kind: str, msg: str) -> "None":
+    if _json_requested():
+        print(json.dumps({"ok": False, "verb": "playwright", "error": kind, "msg": msg}))
+    else:
+        print(f"pwright: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _ensure_playwright():
+    try:
+        from playwright.sync_api import sync_playwright, Error  # type: ignore
+        return sync_playwright, Error
+    except Exception as first_err:
+        cands = []
+        env_py = os.environ.get("SPECRIPPER_PLAYWRIGHT_PY") or os.environ.get("PLAYWRIGHT_PY")
+        if env_py:
+            cands.append(env_py)
+        home = Path.home()
+        cands += [
+            str(home / "Software" / "Cannon" / ".venv" / "bin" / "python"),
+            str(home / "Desktop" / "ENGRAM" / "Projects" / "Software" / "Cannon" / ".venv" / "bin" / "python"),
+            str(home / ".local" / "share" / "specripper" / "venv" / "bin" / "python"),
+        ]
+        me = str(Path(sys.executable).resolve())
+        for py in cands:
+            if not py or not Path(py).exists():
+                continue
+            if str(Path(py).resolve()) == me:
+                continue
+            try:
+                r = subprocess.run([py, "-c", "import playwright"], capture_output=True, timeout=10)
+            except Exception:
+                continue
+            if r.returncode == 0:
+                os.execv(py, [py, os.path.abspath(__file__)] + _orig_argv)
+        _die(2, "precondition",
+             "Playwright is not available to python3. Set SPECRIPPER_PLAYWRIGHT_PY to a Python that has it, "
+             "or run: python3 -m pip install playwright && playwright install chromium "
+             f"(import error: {str(first_err)[:120]})")
+
+
+def _launch(pw, Error):
+    last = None
+    for kwargs in (
+        {"headless": True, "args": ["--disable-dev-shm-usage"]},
+        {"headless": True, "args": ["--no-sandbox", "--disable-dev-shm-usage"]},
+        {"headless": True, "channel": "chrome", "args": ["--disable-dev-shm-usage"]},
+    ):
+        try:
+            return pw.chromium.launch(**kwargs)
+        except Exception as e:
+            last = e
+    _die(2, "precondition", f"could not launch Chromium/Chrome: {str(last)[:200]}")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _clean(s: str, limit: int = 1200) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s[:limit]
+
+
+def _context(browser):
+    _blocked_urls.clear()
+    ctx = browser.new_context(
+        viewport={"width": 1440, "height": 1000},
+        locale="en-US",
+        user_agent=("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+    )
+    # Text-first: skip images/fonts/media unless a page needs them.
+    def route(r):
+        try:
+            if r.request.resource_type in ("image", "media", "font"):
+                try:
+                    _blocked_urls.add(r.request.url)
+                except Exception:
+                    pass
+                r.abort()
+            else:
+                r.continue_()
+        except Exception:
+            try:
+                r.continue_()
+            except Exception:
+                pass
+    ctx.route("**/*", route)
+    return ctx
+
+
+def _wire_console(page, logs: list, page_url: str = ""):
+    cap = 250
+
+    def add(kind, text, loc=None):
+        if len(logs) >= cap:
+            return
+        item = {"type": kind, "text": _clean(text, 1500)}
+        if page_url:
+            item["page"] = page_url
+        if loc:
+            try:
+                item["location"] = loc
+            except Exception:
+                pass
+        logs.append(item)
+
+    def on_console(msg):
+        loc = None
+        try:
+            loc = msg.location
+            if isinstance(loc, dict):
+                loc = {k: loc.get(k) for k in ("url", "lineNumber", "columnNumber") if loc.get(k) is not None}
+        except Exception:
+            loc = None
+        text = getattr(msg, "text", str(msg))
+        typ = getattr(msg, "type", "log") or "log"
+        if (typ == "error" and "Failed to load resource" in text
+                and isinstance(loc, dict) and loc.get("url") in _blocked_urls):
+            return
+        add(typ, text, loc)
+
+    page.on("console", on_console)
+    page.on("pageerror", lambda e: add("pageerror", str(e)))
+    def on_requestfailed(r):
+        if getattr(r, "resource_type", "") in ("image", "media", "font"):
+            return
+        add("requestfailed", f"{getattr(r, 'method', '?')} {getattr(r, 'url', '?')} — {getattr(r, 'failure', '')}")
+
+    page.on("requestfailed", on_requestfailed)
+
+
+def _unwrap_ddg(href: str) -> str:
+    try:
+        if href.startswith("//"):
+            href = "https:" + href
+        u = urllib.parse.urlparse(href)
+        host = (u.netloc or "").lower()
+        if "duckduckgo.com" in host:
+            qs = urllib.parse.parse_qs(u.query)
+            if "uddg" in qs and qs["uddg"]:
+                return urllib.parse.unquote(qs["uddg"][0])
+        if "bing.com" in host and u.path.startswith("/ck/"):
+            qs = urllib.parse.parse_qs(u.query)
+            uval = (qs.get("u") or [""])[0]
+            if uval.startswith("a1"):
+                b = uval[2:]
+                b += "=" * (-len(b) % 4)
+                try:
+                    return base64.urlsafe_b64decode(b).decode("utf-8", "replace")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return href
+
+
+def _valid_result_url(url: str) -> bool:
+    return url.startswith(("http://", "https://"))
+
+
+def _search_once(page, query: str, engine: str, max_n: int) -> dict:
+    if engine == "ddg":
+        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            page.wait_for_selector("a.result__a", timeout=8000)
+        except Exception:
+            pass
+        raw = page.evaluate("""() => {
+          const out = [];
+          document.querySelectorAll('a.result__a').forEach(a => {
+            const res = a.closest('.result') || a.parentElement;
+            const sn = res ? res.querySelector('.result__snippet') : null;
+            out.push({title: (a.innerText || '').trim(), href: a.href || '',
+                      snippet: sn ? (sn.innerText || '').trim() : ''});
+          });
+          return out;
+        }""")
+        block = ""
+        if not raw:
+            block = _clean(page.evaluate("() => document.body ? document.body.innerText : ''"), 400)
+    elif engine == "bing":
+        url = "https://www.bing.com/search?q=" + urllib.parse.quote_plus(query) + f"&count={max_n * 2}"
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            page.wait_for_selector("li.b_algo h2 a, h2 a", timeout=8000)
+        except Exception:
+            pass
+        raw = page.evaluate("""() => {
+          const out = [];
+          document.querySelectorAll('li.b_algo').forEach(li => {
+            const h = li.querySelector('h2');
+            const a = (h && h.querySelector('a')) || li.querySelector('h2 a') || li.querySelector('a[href]');
+            if (!a) return;
+            const sn = li.querySelector('.b_caption p, p');
+            const lines = (li.innerText || '').split('\n').map(x => x.trim()).filter(Boolean);
+            const title = (a.innerText || (h && h.innerText) || lines[0] || '').trim();
+            const snip = sn ? (sn.innerText || '').trim() : lines.slice(1, 3).join(' ');
+            out.push({title, href: a.href || '', snippet: snip});
+          });
+          if (!out.length) {
+            document.querySelectorAll('h2 a').forEach(a => {
+              const h = a.closest('h2');
+              const par = h && h.parentElement;
+              const sn = par ? par.querySelector('p') : null;
+              const txt = (a.innerText || (h && h.innerText) || '').trim();
+              out.push({title: txt, href: a.href || '',
+                        snippet: sn ? (sn.innerText || '').trim() : ''});
+            });
+          }
+          return out;
+        }""")
+        block = ""
+        if not raw:
+            block = _clean(page.evaluate("() => document.body ? document.body.innerText : ''"), 400)
+    elif engine == "bing-rss":
+        url = "https://www.bing.com/search?format=rss&q=" + urllib.parse.quote_plus(query)
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        except Exception:
+            pass
+        content = ""
+        try:
+            content = page.content()
+        except Exception:
+            content = ""
+        if not content or "<rss" not in content.lower():
+            try:
+                content = page.evaluate("() => document.documentElement ? document.documentElement.outerHTML : ''")
+            except Exception:
+                content = ""
+        if not content or "<rss" not in content.lower():
+            try:
+                content = page.context.request.get(url).text()
+            except Exception:
+                pass
+        raw = []
+        for item in re.findall(r"<item\b[^>]*>(.*?)</item>", content, re.I | re.S):
+            def pick(tag):
+                m = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", item, re.I | re.S)
+                if not m:
+                    return ""
+                txt = re.sub(r"<!\[CDATA\[(.*?)\]\]>", lambda mm: mm.group(1), m.group(1), flags=re.S)
+                txt = re.sub(r"<[^>]+>", " ", txt)
+                return html.unescape(txt).strip()
+            raw.append({"title": pick("title"), "href": pick("link"), "snippet": pick("description")})
+        block = ""
+        if not raw:
+            block = _clean(page.evaluate("() => document.body ? document.body.innerText : ''"), 400)
+    else:
+        return {"engine": engine, "url": "", "results": [], "blocked": "unknown engine"}
+
+    results = []
+    seen = set()
+    for r in raw or []:
+        href = _unwrap_ddg(str(r.get("href") or ""))
+        if not _valid_result_url(href):
+            continue
+        if re.search(r"duckduckgo\.com|bing\.com|microsoft\.com", urllib.parse.urlparse(href).netloc):
+            continue
+        if href in seen:
+            continue
+        seen.add(href)
+        results.append({
+            "title": _clean(r.get("title") or "", 240),
+            "url": href,
+            "host": urllib.parse.urlparse(href).netloc,
+            "snippet": _clean(r.get("snippet") or "", 400),
+        })
+        if len(results) >= max_n:
+            break
+    diag = {}
+    if not results:
+        try:
+            diag["page_title"] = _clean(page.title(), 160)
+            diag["text_excerpt"] = _clean(page.evaluate("() => document.body ? document.body.innerText : ''"), 240)
+        except Exception:
+            pass
+    return {"engine": engine, "url": url, "results": results,
+            "blocked": block if not results else "", "diagnostics": diag}
+
+
+def do_search(page, query: str, max_n: int, engine: str, sites: list[str]) -> dict:
+    q = query
+    if sites:
+        q = f"{q} (" + " OR ".join(f"site:{s}" for s in sites) + ")"
+    attempts = []
+    if engine == "auto":
+        engines = ["ddg", "bing-rss", "bing"]
+    elif engine == "bing":
+        engines = ["bing-rss", "bing"]
+    else:
+        engines = [engine]
+    chosen = None
+    for eng in engines:
+        try:
+            res = _search_once(page, q, eng, max_n)
+        except Exception as e:
+            res = {"engine": eng, "url": "", "results": [], "blocked": f"{type(e).__name__}: {str(e)[:200]}",
+                   "diagnostics": {}}
+        res["query"] = q
+        attempts.append(res)
+        if res.get("results"):
+            chosen = res
+            break
+    out = chosen or attempts[-1]
+    out["attempts"] = [{"engine": a["engine"], "count": len(a.get("results") or []),
+                        "blocked": a.get("blocked") or "",
+                        "diagnostics": a.get("diagnostics") or {}} for a in attempts]
+    out["original_query"] = query
+    return out
+
+
+def _parse_jsonld_products(raw_list: list[str]) -> list[dict]:
+    products = []
+
+    def add_from_obj(obj):
+        if isinstance(obj, list):
+            for x in obj:
+                add_from_obj(x)
+            return
+        if not isinstance(obj, dict):
+            return
+        typ = obj.get("@type")
+        types = typ if isinstance(typ, list) else [typ]
+        types_l = [str(t).lower() for t in types if t]
+        is_product = any("product" in t for t in types_l)
+        is_offer = any("offer" in t for t in types_l)
+        if is_product or is_offer:
+            name = obj.get("name") or ""
+            sku = obj.get("sku") or obj.get("mpn") or ""
+            brand = obj.get("brand")
+            if isinstance(brand, dict):
+                brand = brand.get("name") or ""
+            offers = obj.get("offers")
+            if offers is None and is_offer:
+                offers = obj
+            offer_list = offers if isinstance(offers, list) else ([offers] if offers else [])
+            for off in offer_list:
+                if not isinstance(off, dict):
+                    continue
+                price = off.get("price") or off.get("lowPrice") or off.get("highPrice") or ""
+                cur = off.get("priceCurrency") or ""
+                avail = off.get("availability") or ""
+                url = off.get("url") or obj.get("url") or ""
+                item = {
+                    "name": _clean(name, 200), "sku": _clean(sku, 80),
+                    "brand": _clean(brand, 80), "price": str(price), "currency": cur,
+                    "availability": str(avail).split("/")[-1],
+                    "url": str(url),
+                }
+                if any(item[k] for k in ("name", "price", "sku")):
+                    products.append(item)
+        for k, v in obj.items():
+            if is_product and k == "offers":
+                continue
+            if isinstance(v, (dict, list)):
+                try:
+                    add_from_obj(v)
+                except Exception:
+                    pass
+
+    for raw in raw_list:
+        try:
+            add_from_obj(json.loads(raw))
+        except Exception:
+            pass
+    # dedupe
+    seen = set()
+    out = []
+    for p in products:
+        key = (p.get("name"), p.get("price"), p.get("currency"), p.get("url"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out[:30]
+
+
+def _extract_page(page, url: str, status: int | None, logs: list, text_limit: int) -> dict:
+    try:
+        js = page.evaluate("""() => {
+          const meta = {};
+          document.querySelectorAll('meta').forEach(m => {
+            const k = m.getAttribute('property') || m.getAttribute('name') || m.getAttribute('itemprop');
+            const v = m.getAttribute('content');
+            if (k && v) meta[k] = v;
+          });
+          const jsonld = [];
+          document.querySelectorAll('script[type="application/ld+json"]').forEach(s => {
+            if (s.textContent) jsonld.push(s.textContent);
+          });
+          const links = [];
+          document.querySelectorAll('a[href]').forEach(a => {
+            const href = a.href || '';
+            if (!/^https?:/i.test(href)) return;
+            links.push({text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 140), href});
+          });
+          const text = document.body ? (document.body.innerText || '') : '';
+          return {title: document.title || '', meta, jsonld, links, text};
+        }""")
+    except Exception as e:
+        js = {"title": "", "meta": {}, "jsonld": [], "links": [], "text": f"(extract failed: {e})"}
+    text = str(js.get("text") or "")
+    links = []
+    seen = set()
+    for l in js.get("links") or []:
+        h = l.get("href")
+        if h and h not in seen:
+            seen.add(h)
+            links.append({"text": _clean(l.get("text"), 120), "url": h})
+    products = _parse_jsonld_products(js.get("jsonld") or [])
+    meta = js.get("meta") or {}
+    price_bits = {k: meta[k] for k in meta if any(x in k.lower() for x in
+                  ("price", "currency", "product", "og:title", "description"))}
+    prices = []
+    for m in re.finditer(r"(?:[$£€¥]|USD\s?|EUR\s?|GBP\s?)\s?\d[\d,.]*(?:\.\d+)?", text):
+        p = m.group(0).strip()
+        if p not in prices:
+            prices.append(p)
+        if len(prices) >= 16:
+            break
+    return {
+        "url": url,
+        "final_url": getattr(page, "url", url),
+        "status": status,
+        "title": _clean(js.get("title") or "", 240),
+        "meta": price_bits,
+        "products": products,
+        "price_mentions": prices,
+        "text_length": len(text),
+        "text_excerpt": text[:text_limit],
+        "links": links[:80],
+    }
+
+
+def _visit(page, url: str, logs: list, text_limit: int) -> dict:
+    status = None
+    try:
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        status = resp.status if resp is not None else None
+    except Exception as e:
+        logs.append({"type": "navigation_error", "text": _clean(f"{url}: {type(e).__name__}: {str(e)[:240]}")})
+        return {"url": url, "final_url": url, "status": None, "title": "", "meta": {}, "products": [],
+                "price_mentions": [], "text_length": 0, "text_excerpt": "", "links": [],
+                "error": f"{type(e).__name__}: {str(e)[:240]}"}
+    try:
+        page.wait_for_timeout(900)
+    except Exception:
+        pass
+    out = _extract_page(page, url, status, logs, text_limit)
+    if status and status >= 400:
+        out["error"] = f"HTTP {status}"
+    return out
+
+
+def _write_console(path: Path, logs: list[dict]) -> None:
+    lines = []
+    for l in logs:
+        loc = l.get("location")
+        where = ""
+        if isinstance(loc, dict) and loc.get("url"):
+            where = f" ({loc.get('url')}:{loc.get('lineNumber', '?')})"
+        page = f" [{l['page']}]" if l.get("page") else ""
+        lines.append(f"[{l.get('type', 'log')}]{page}{where} {l.get('text', '')}")
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def _console_summary(logs: list[dict]) -> str:
+    if not logs:
+        return "console: (empty)"
+    counts = {}
+    for l in logs:
+        counts[l.get("type", "?")] = counts.get(l.get("type", "?"), 0) + 1
+    errs = [l for l in logs if l.get("type") in ("error", "pageerror", "navigation_error", "requestfailed")]
+    out = "console: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    if errs:
+        out += "\nconsole errors:"
+        for l in errs[:8]:
+            out += f"\n  [{l.get('type')}] {l.get('text', '')[:220]}"
+    return out
+
+
+def _slugify(s: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-")
+    return (s[:80] or "page")
+
+
+def cmd_search(page, args) -> dict:
+    logs: list[dict] = []
+    _wire_console(page, logs)
+    res = do_search(page, args.query, args.max, args.engine, args.site or [])
+    res["searched_at"] = _now()
+    res["console"] = logs
+    return res
+
+
+def cmd_page(page, args) -> dict:
+    logs: list[dict] = []
+    _wire_console(page, logs)
+    out = _visit(page, args.url, logs, args.text_limit)
+    out["fetched_at"] = _now()
+    out["console"] = logs
+    saved = []
+    if args.out:
+        d = Path(args.out).expanduser()
+        d.mkdir(parents=True, exist_ok=True)
+        name = _slugify(urllib.parse.urlparse(args.url).netloc + "-" + (out.get("title") or "page"))
+        (d / f"{name}.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+        (d / f"{name}.txt").write_text(out.get("text_excerpt", "") + "\n", encoding="utf-8")
+        _write_console(d / f"{name}.console.log", logs)
+        saved = [str(d / f"{name}.json"), str(d / f"{name}.txt"), str(d / f"{name}.console.log")]
+    out["saved"] = saved
+    return out
+
+
+def cmd_hunt(page, args, browser_ctx_factory=None) -> dict:
+    # Search on one page, then visit results in fresh tabs in the same context.
+    logs: list[dict] = []
+    search_logs: list[dict] = []
+    _wire_console(page, search_logs, "search")
+    res = do_search(page, args.query, args.max, args.engine, args.site or [])
+    logs.extend(search_logs)
+    pages = []
+    ctx = page.context
+    for i, r in enumerate(res.get("results", [])[: args.visit], 1):
+        plogs: list[dict] = []
+        tab = ctx.new_page()
+        try:
+            _wire_console(tab, plogs, r["url"])
+            p = _visit(tab, r["url"], plogs, args.text_limit)
+            p["search_rank"] = i
+            p["search_title"] = r.get("title")
+            p["snippet"] = r.get("snippet")
+            pages.append(p)
+        finally:
+            logs.extend(plogs)
+            try:
+                tab.close()
+            except Exception:
+                pass
+    # Ranked list of all links: visited product pages first (with price if found), then search results.
+    all_links = []
+    seen = set()
+    for p in pages:
+        url = p.get("final_url") or p.get("url")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        price = ""
+        cur = ""
+        if p.get("products"):
+            price = str(p["products"][0].get("price") or "")
+            cur = str(p["products"][0].get("currency") or "")
+        elif p.get("price_mentions"):
+            price = p["price_mentions"][0]
+        all_links.append({
+            "title": p.get("title") or url,
+            "url": url,
+            "source": "visited",
+            "search_rank": p.get("search_rank"),
+            "price": price,
+            "currency": cur,
+            "status": p.get("status"),
+            "snippet": p.get("snippet") or "",
+        })
+    for r in res.get("results", []):
+        if r["url"] in seen:
+            continue
+        seen.add(r["url"])
+        all_links.append({
+            "title": r.get("title") or r["url"], "url": r["url"], "source": "search",
+            "search_rank": None, "price": "", "currency": "", "status": None,
+            "snippet": r.get("snippet") or "",
+        })
+    out = {
+        "query": args.query,
+        "searched_at": _now(),
+        "engine": res.get("engine"),
+        "attempts": res.get("attempts", []),
+        "results": res.get("results", []),
+        "pages": pages,
+        "links": all_links,
+        "console": logs,
+    }
+    saved = {}
+    if args.out:
+        d = Path(args.out).expanduser()
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        base = f"hunt-{stamp}"
+        jf = d / f"{base}.json"
+        jf.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+        lf = d / f"{base}.links.md"
+        lines = [f"# Links — {args.query}", "", f"searched: {out['searched_at']}", ""]
+        for i, l in enumerate(all_links, 1):
+            extra = ""
+            if l.get("price"):
+                extra = f" — {l.get('currency', '')} {l['price']}".strip()
+            lines.append(f"{i}. [{_clean(l['title'], 160)}]({l['url']}){extra}")
+            if l.get("snippet"):
+                lines.append(f"   - {l['snippet'][:240]}")
+        lf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cf = d / f"{base}.console.log"
+        _write_console(cf, logs)
+        # Save page text excerpts beside the hunt for material evidence.
+        for p in pages:
+            url = p.get("final_url") or p.get("url") or ""
+            name = _slugify(urllib.parse.urlparse(url).netloc + "-" + (p.get("title") or "page"))
+            (d / f"{name}.txt").write_text(p.get("text_excerpt", "") + "\n", encoding="utf-8")
+        saved = {"json": str(jf), "links": str(lf), "console": str(cf)}
+    out["saved"] = saved
+    return out
+
+
+def _human_search(d: dict) -> str:
+    lines = [f"search: {d.get('query')} [{d.get('engine')}] — {len(d.get('results') or [])} results"]
+    for i, r in enumerate(d.get("results") or [], 1):
+        lines.append(f"{i}. {r['title']}\n   {r['url']}")
+        if r.get("snippet"):
+            lines.append(f"   {r['snippet'][:220]}")
+    for a in d.get("attempts") or []:
+        if not a.get("count"):
+            why = a.get("blocked") or ""
+            diag = a.get("diagnostics") or {}
+            if not why and diag.get("page_title"):
+                why = f"page title {diag.get('page_title')!r}: {diag.get('text_excerpt', '')[:160]}"
+            lines.append(f"note: {a['engine']} returned no results" + (f": {why[:300]}" if why else ""))
+    lines.append(_console_summary(d.get("console") or []))
+    return "\n".join(lines)
+
+
+def _human_page(d: dict) -> str:
+    lines = [f"page: {d.get('title') or '(no title)'}\n  {d.get('final_url') or d.get('url')} [status {d.get('status')}]"]
+    if d.get("error"):
+        lines.append(f"  error: {d['error']}")
+    for p in (d.get("products") or [])[:8]:
+        price = f"{p.get('price', '')} {p.get('currency', '')}".strip()
+        lines.append(f"  product: {p.get('name', '')} — {price} — {p.get('availability', '')}")
+    if d.get("price_mentions"):
+        lines.append("  price mentions: " + ", ".join(d["price_mentions"][:8]))
+    if d.get("meta"):
+        lines.append("  meta: " + json.dumps(d["meta"], ensure_ascii=False)[:300])
+    excerpt = _clean(d.get("text_excerpt") or "", 700)
+    if excerpt:
+        lines.append(f"  text: {excerpt}")
+    if d.get("saved"):
+        lines.append("  saved: " + ", ".join(d["saved"]))
+    lines.append(_console_summary(d.get("console") or []))
+    return "\n".join(lines)
+
+
+def _human_hunt(d: dict) -> str:
+    lines = [f"hunt: {d.get('query')} [{d.get('engine')}] — {len(d.get('results') or [])} search results, "
+             f"{len(d.get('pages') or [])} visited"]
+    for i, l in enumerate(d.get("links") or [], 1):
+        extra = ""
+        if l.get("price"):
+            extra = f" — {l.get('currency', '')} {l['price']}".strip()
+        lines.append(f"{i}. {l['title']}\n   {l['url']}{extra}")
+    for p in d.get("pages") or []:
+        if p.get("products"):
+            pr = p["products"][0]
+            lines.append(f"verified offer: {pr.get('name') or p.get('title')} — {pr.get('price')} {pr.get('currency')} "
+                         f"({pr.get('availability')})")
+    if d.get("saved"):
+        lines.append("saved: " + ", ".join(f"{k}={v}" for k, v in d["saved"].items()))
+    lines.append(_console_summary(d.get("console") or []))
+    return "\n".join(lines)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="pwright", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("search", help="search the web and return result links")
+    s.add_argument("query")
+    s.add_argument("--max", type=int, default=10)
+    s.add_argument("--site", action="append", default=[])
+    s.add_argument("--engine", choices=("auto", "ddg", "bing"), default="auto")
+
+    pg = sub.add_parser("page", help="open a page and extract facts/offers/text/console")
+    pg.add_argument("url")
+    pg.add_argument("--out", help="directory to save page JSON/text/console")
+    pg.add_argument("--text-limit", type=int, default=8000)
+
+    h = sub.add_parser("hunt", help="search + visit top results + save links/evidence")
+    h.add_argument("query")
+    h.add_argument("--max", type=int, default=10)
+    h.add_argument("--visit", type=int, default=3)
+    h.add_argument("--site", action="append", default=[])
+    h.add_argument("--engine", choices=("auto", "ddg", "bing"), default="auto")
+    h.add_argument("--out", help="directory for JSON/links/console evidence (e.g. project research/)")
+    h.add_argument("--text-limit", type=int, default=8000)
+    return p
+
+
+def main(argv: list[str]) -> int:
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code or 0)
+    if not hasattr(args, "cmd"):
+        parser.print_help()
+        return 0
+    if getattr(args, "url", None) and not str(args.url).startswith(("http://", "https://")):
+        _die(1, "usage", "page URL must be http(s)")
+    if getattr(args, "max", 10) < 1 or getattr(args, "visit", 1) < 1:
+        _die(1, "usage", "--max and --visit must be >= 1")
+    sync_playwright, Error = _ensure_playwright()
+    with sync_playwright() as pw:
+        browser = _launch(pw, Error)
+        try:
+            ctx = _context(browser)
+            page = ctx.new_page()
+            if args.cmd == "search":
+                data = cmd_search(page, args)
+                text = _human_search(data)
+            elif args.cmd == "page":
+                data = cmd_page(page, args)
+                text = _human_page(data)
+            elif args.cmd == "hunt":
+                data = cmd_hunt(page, args)
+                text = _human_hunt(data)
+            else:
+                _die(1, "usage", f"unknown command {args.cmd}")
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+    if as_json:
+        print(json.dumps({"ok": True, "verb": "playwright", "data": data}, ensure_ascii=False))
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(_orig_argv))
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        _die(5, "failed", f"{type(e).__name__}: {str(e)[:300]}")

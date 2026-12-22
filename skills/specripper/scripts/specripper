@@ -1,0 +1,1221 @@
+#!/usr/bin/env python3
+"""specripper — state, ledger and project workspace for the specripper skill.
+
+SpecRipper is the informed-buy agent: it recursively inventories a home system
+and a proposed component/system, finds bottlenecks, and hunts real products or
+software dependencies with Playwright. This command only owns the persistent
+memory and project materials; the skill (SKILL.md) owns the reasoning.
+
+Home: ~/specripper (override with SPECRIPPER_HOME or `specripper move PATH`).
+  traits.json    JSON list of traits that matter; grows as the agent learns
+  projects.csv   canonical project ledger, one row per project (with notes + constraints)
+  work/<slug>/   per-project materials: brief, priorities, probes, research, candidates, links, decision
+
+Commands:
+  init [--path DIR]                 create home, seed traits.json and projects.csv
+  where                             print resolved home and file paths
+  move NEW_PATH                     move the home folder and remember its new location
+  traits [list]                     list traits (numbered, ready for rating)
+  trait add NAME [opts]             append a trait to traits.json if new (dedupes)
+  projects                          list projects from projects.csv
+  patterns                          summarize recurring user priorities/constraints
+  project new SLUG [opts]           create a project row + work folder
+  project rate SLUG [opts]          parse initial ratings/notes into priorities.json
+  project update SLUG [opts]        update bottleneck/chosen/notes/status/satisfaction
+  link SLUG --product P --url U     add/update a verified candidate link + rewrite links.md
+  project dir SLUG                  print the project's work folder path
+
+Rating scale (also stored in priorities.json):
+  4 = very important   3 = important   2 = not very important   1 = not important
+
+Examples:
+  specripper init
+  specripper project new ssd-upgrade --goal "Fix slow builds" --kind hardware --budget 120
+  specripper project rate ssd-upgrade --ratings "4 4 4 3 ..." --order "Cost,Speed,Compatibility"
+  specripper link ssd-upgrade --product "..." --url "https://..." --price 89.99 --specs "1TB NVMe"
+  specripper project update ssd-upgrade --status chosen --chosen "..." --bottleneck "PCIe 3.0 x4 slot"
+  specripper move ~/Documents/specripper
+
+Use `specprobe --project SLUG` to fill home-system.json/.md, and `ofan pw` for Playwright research.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import secrets
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = 1
+DEFAULT_HOME = Path.home() / "specripper"
+
+RATING_LABELS = {
+    4: "very important",
+    3: "important",
+    2: "not very important",
+    1: "not important",
+}
+SCALE_DOC = {str(k): v for k, v in RATING_LABELS.items()}
+
+DEFAULT_TRAITS = [
+    ("Speed", "Latency, throughput, responsiveness", "higher"),
+    ("Cost", "Purchase price, total cost of ownership, best deal", "lower"),
+    ("Compatibility", "Fits the home system and existing stack: connectors, drivers, OS, standards", "higher"),
+    ("Quality", "Reliability, build quality, support, warranty", "higher"),
+    ("Capacity", "RAM, VRAM, storage, bandwidth or headroom", "higher"),
+    ("Power & Thermals", "Power draw, PSU headroom, heat, cooling, efficiency", "lower"),
+    ("Noise", "Fan noise, coil whine, acoustics", "lower"),
+    ("FOSS & Openness", "Open source, no lock-in, privacy, repairability; default bias for software", "higher"),
+    ("Upgradeability", "Future upgrades, standards, repairability, longevity", "higher"),
+    ("Availability", "In stock, shipping time, local/region access", "higher"),
+    ("Size & Fit", "Dimensions, clearance, form factor, ports", "higher"),
+    ("Ecosystem & Support", "Community, docs, long-term support, plugins", "higher"),
+]
+
+PROJECT_COLUMNS = [
+    "project_id", "created_at", "updated_at", "project_name", "slug", "kind", "status",
+    "goal", "workload", "home_system", "proposed_component", "priority_order", "ratings",
+    "priority_notes", "constraints", "budget", "currency", "location", "bottleneck",
+    "candidates_considered", "chosen_option", "chosen_url", "price", "links", "workdir",
+    "satisfaction", "notes",
+]
+
+CANDIDATE_COLUMNS = [
+    "rank", "product", "url", "retailer", "price", "currency", "condition", "stock",
+    "key_specs", "fit_score", "risks", "verified_at", "notes",
+]
+
+KINDS = ("hardware", "software", "system", "dependency", "upgrade", "other")
+STATUSES = ("intake", "probing", "hunting", "deciding", "chosen", "purchased", "done", "abandoned")
+
+TRAIT_ADDED = "seed"
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def pointer_file() -> Path:
+    cfg = os.environ.get("SPECRIPPER_CONFIG")
+    base = Path(cfg).expanduser() if cfg else (Path.home() / ".config" / "specripper")
+    return base / "home"
+
+
+def resolve_home() -> Path:
+    override = os.environ.get("SPECRIPPER_HOME")
+    if override:
+        return Path(override).expanduser().resolve()
+    ptr = pointer_file()
+    if ptr.exists():
+        try:
+            line = ptr.read_text(encoding="utf-8").strip()
+            if line:
+                return Path(line).expanduser().resolve()
+        except OSError:
+            pass
+    return DEFAULT_HOME
+
+
+def traits_path(home: Path) -> Path:
+    return home / "traits.json"
+
+
+def projects_path(home: Path) -> Path:
+    return home / "projects.csv"
+
+
+def work_root(home: Path) -> Path:
+    return home / "work"
+
+
+def write_pointer(path: Path) -> None:
+    ptr = pointer_file()
+    ptr.parent.mkdir(parents=True, exist_ok=True)
+    ptr.write_text(str(path.resolve()) + "\n", encoding="utf-8")
+
+
+def seed_traits() -> list[dict]:
+    return [
+        {"name": n, "description": d, "prefer": p, "added_at": TRAIT_ADDED}
+        for n, d, p in DEFAULT_TRAITS
+    ]
+
+
+def read_traits(home: Path) -> list[dict]:
+    p = traits_path(home)
+    if not p.exists():
+        data = seed_traits()
+        home.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return data
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("traits.json must be a JSON list")
+    return data
+
+
+def write_traits(home: Path, traits: list[dict]) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    tmp = traits_path(home).with_name(".traits.json.tmp")
+    tmp.write_text(json.dumps(traits, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, traits_path(home))
+
+
+def read_projects(home: Path) -> list[dict]:
+    p = projects_path(home)
+    if not p.exists():
+        write_projects(home, [])
+        return []
+    with p.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        rows = []
+        for raw in reader:
+            rows.append({col: (raw.get(col) or "") for col in PROJECT_COLUMNS})
+        return rows
+
+
+def write_projects(home: Path, rows: list[dict]) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    p = projects_path(home)
+    tmp = p.with_name(".projects.csv.tmp")
+    with tmp.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=PROJECT_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({col: row.get(col, "") for col in PROJECT_COLUMNS})
+    os.replace(tmp, p)
+
+
+def read_candidates(workdir: Path) -> list[dict]:
+    p = workdir / "candidates.csv"
+    if not p.exists():
+        return []
+    with p.open("r", encoding="utf-8", newline="") as f:
+        return [{col: (r.get(col) or "") for col in CANDIDATE_COLUMNS}
+                for r in csv.DictReader(f)]
+
+
+def write_candidates(workdir: Path, rows: list[dict]) -> None:
+    p = workdir / "candidates.csv"
+    tmp = p.with_name(".candidates.csv.tmp")
+    with tmp.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CANDIDATE_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({col: row.get(col, "") for col in CANDIDATE_COLUMNS})
+    os.replace(tmp, p)
+
+
+def read_json(path: Path, default=None):
+    if not path.exists():
+        return default
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def init_home(home: Path) -> dict:
+    home.mkdir(parents=True, exist_ok=True)
+    work_root(home).mkdir(parents=True, exist_ok=True)
+    if not traits_path(home).exists():
+        write_traits(home, seed_traits())
+    if not projects_path(home).exists():
+        write_projects(home, [])
+    readme = home / "README.md"
+    if not readme.exists():
+        readme.write_text(
+            "# SpecRipper home\n\n"
+            "The informed-buy agent's own folder. Managed with `specripper`.\n\n"
+            "- `traits.json` — JSON list of traits that matter, grown over time.\n"
+            "- `projects.csv` — canonical project ledger (priorities, constraints, notes, links, outcomes).\n"
+            "- `work/<slug>/` — per-project materials: brief, priorities, home/proposed systems, "
+            "bottlenecks, research, candidates, links, decision.\n\n"
+            "Move this folder anytime with `specripper move NEW_PATH`.\n",
+            encoding="utf-8",
+        )
+    return {
+        "home": str(home),
+        "traits": str(traits_path(home)),
+        "projects": str(projects_path(home)),
+        "work": str(work_root(home)),
+    }
+
+
+def emit(data, text: str, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({"ok": True, **data}, ensure_ascii=False))
+    else:
+        print(text)
+
+
+# ── ratings ─────────────────────────────────────────────────────────────────
+
+_KEYWORDS = [
+    ("not very important", 2),
+    ("very important", 4),
+    ("not important", 1),
+    ("important", 3),
+]
+_RATING_RE = r"(not very important|very important|not important|important|[1-4])"
+
+
+def _rating_value(token: str):
+    t = token.strip().lower()
+    if t.isdigit():
+        n = int(t)
+        return n if n in RATING_LABELS else None
+    for kw, val in _KEYWORDS:
+        if t == kw:
+            return val
+    return None
+
+
+def _lookup_trait(name: str, names: list[str]):
+    low = name.strip().lower()
+    for i, n in enumerate(names):
+        if n.lower() == low:
+            return i
+    return None
+
+
+def parse_ratings(text: str, names: list[str]) -> dict:
+    """Parse compact digits, numbered/name lines, or JSON into ratings + notes.
+
+    Accepted forms:
+      4341 3431 2143             compact string (one digit per trait, in order)
+      4 3 4 1 ...                separators allowed
+      JSON object {"Speed":4,...} or JSON list [4,3,...]
+      1. Speed: 4 -- fast
+      2. Cost: 3
+      4. Quality: 1 but it needs to be good
+      Speed: 4
+      4 (bare, one per line mapped in order)
+    """
+    raw = text.strip()
+    notes: dict[str, str] = {}
+    ratings: dict[str, int] = {}
+    errors: list[str] = []
+
+    if not raw:
+        return {"ratings": {}, "notes": {}, "missing": names[:], "errors": ["empty rating input"]}
+
+    # JSON first
+    if raw[:1] in "[{":
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    idx = _lookup_trait(str(k), names)
+                    val = _rating_value(str(v)) if not isinstance(v, int) else _rating_value(str(v))
+                    if idx is None:
+                        errors.append(f"unknown trait {k!r}")
+                    elif val is None:
+                        errors.append(f"bad rating for {k!r}: {v!r}")
+                    else:
+                        ratings[names[idx]] = val
+            elif isinstance(obj, list):
+                if len(obj) != len(names):
+                    errors.append(f"expected {len(names)} ratings, got {len(obj)}")
+                else:
+                    for n, v in zip(names, obj):
+                        val = _rating_value(str(v))
+                        if val is None:
+                            errors.append(f"bad rating for {n}: {v!r}")
+                        else:
+                            ratings[n] = val
+            if ratings and not errors:
+                missing = [n for n in names if n not in ratings]
+                return {"ratings": ratings, "notes": notes, "missing": missing, "errors": []}
+            if errors:
+                return {"ratings": ratings, "notes": notes,
+                        "missing": [n for n in names if n not in ratings], "errors": errors}
+        except json.JSONDecodeError:
+            pass
+
+    # Compact string of digits with optional separators: exactly len(names) digits
+    compact = re.sub(r"[\s,;|]+", "", raw)
+    if re.fullmatch(r"[1-4]+", compact):
+        if len(compact) != len(names):
+            return {"ratings": {}, "notes": {}, "missing": names[:],
+                    "errors": [f"compact rating string has {len(compact)} digits; need {len(names)} "
+                               f"(one per trait in order)"]}
+        return {
+            "ratings": {names[i]: int(ch) for i, ch in enumerate(compact)},
+            "notes": {},
+            "missing": [],
+            "errors": [],
+        }
+
+    # Line / name based
+    lines = []
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        ln = re.sub(r"^[-*•]\s*", "", ln)
+        lines.append(ln)
+
+    if not lines:
+        return {"ratings": {}, "notes": {}, "missing": names[:], "errors": ["no rating lines"]}
+
+    # Case 1: every line is bare rating(+ note), one per trait in order
+    bare = []
+    ok_bare = True
+    for ln in lines:
+        m = re.match(rf"^{_RATING_RE}(?:\s+(.*))?$", ln, re.I)
+        if not m:
+            ok_bare = False
+            break
+        bare.append((_rating_value(m.group(1)), (m.group(2) or "").strip()))
+    if ok_bare and len(bare) == len(names):
+        for name, (val, note) in zip(names, bare):
+            ratings[name] = val
+            if note:
+                notes[name] = note
+        return {"ratings": ratings, "notes": notes, "missing": [], "errors": []}
+    if ok_bare and len(bare) != len(names):
+        errors.append(f"got {len(bare)} bare rating lines; need {len(names)} in trait order")
+        return {"ratings": {}, "notes": {}, "missing": names[:], "errors": errors}
+
+    for ln in lines:
+        used = False
+        # 1. Speed: 4 note   |   Speed = very important note
+        m = re.match(rf"^(?P<name>[A-Za-z][\w &/+\-.]*?)\s*[:=]\s*{_RATING_RE}\b(?P<note>.*)$", ln, re.I)
+        if m:
+            idx = _lookup_trait(m.group("name"), names)
+            val = _rating_value(m.group(2))
+            if idx is None:
+                errors.append(f"unknown trait {m.group('name')!r}")
+            else:
+                name = names[idx]
+                ratings[name] = val
+                note = (m.group("note") or "").strip(" .;-—–")
+                if note:
+                    notes[name] = note
+            used = True
+        # 2. 1. Speed: 4 note  |  1: 4 note  |  1) very important note
+        if not used:
+            m = re.match(
+                rf"^(?P<idx>\d+)\s*[\).:\-]\s*(?:(?P<name>[A-Za-z][\w &/+\-.]*?)\s*[:=]\s*)?"
+                rf"{_RATING_RE}\b(?P<note>.*)$", ln, re.I)
+            if m:
+                idx_num = int(m.group("idx"))
+                name = None
+                if m.group("name"):
+                    t_idx = _lookup_trait(m.group("name"), names)
+                    if t_idx is not None:
+                        name = names[t_idx]
+                if name is None:
+                    if 1 <= idx_num <= len(names):
+                        name = names[idx_num - 1]
+                    else:
+                        errors.append(f"trait number {idx_num} out of range 1..{len(names)}")
+                val = _rating_value(m.group(3))
+                if name:
+                    ratings[name] = val
+                    note = (m.group("note") or "").strip(" .;-—–")
+                    if note:
+                        notes[name] = note
+                used = True
+        # 3. 4 Speed -- note (rating first, then trait name)
+        if not used:
+            m = re.match(rf"^{_RATING_RE}\s+(?P<name>[A-Za-z][\w &/+\-.]*?)(?:\s+[-—–:]\s+|\s+)(?P<note>.*)$", ln, re.I)
+            if m and _lookup_trait(m.group("name"), names) is not None:
+                name = names[_lookup_trait(m.group("name"), names)]
+                ratings[name] = _rating_value(m.group(1))
+                note = (m.group("note") or "").strip(" .;-—–")
+                if note:
+                    notes[name] = note
+                used = True
+        if not used:
+            errors.append(f"could not parse line: {ln!r}")
+
+    missing = [n for n in names if n not in ratings]
+    return {"ratings": ratings, "notes": notes, "missing": missing, "errors": errors}
+
+
+def derive_constraints(notes: dict) -> list[str]:
+    out = []
+    for trait, note in notes.items():
+        n = note.strip()
+        low = n.lower()
+        if any(k in low for k in ("must", "need", "needs", "has to", "only", "no ", "minimum", "at least", "good")):
+            clean = re.sub(r"^(but|although|though)\s+", "", n, flags=re.I).strip()
+            out.append(f"{trait}: {clean}")
+    return out
+
+
+# ── project files ───────────────────────────────────────────────────────────
+
+def make_workdir(home: Path, slug: str) -> Path:
+    wd = work_root(home) / slug
+    (wd / "research").mkdir(parents=True, exist_ok=True)
+    return wd
+
+
+def write_brief(wd: Path, row: dict, priorities: dict | None) -> None:
+    lines = [
+        f"# {row.get('project_name') or row.get('slug')}",
+        "",
+        f"- project_id: `{row.get('project_id', '')}`",
+        f"- slug: `{row.get('slug', '')}`",
+        f"- kind: {row.get('kind', '')}",
+        f"- status: {row.get('status', '')}",
+        f"- updated: {row.get('updated_at', '')}",
+        "",
+        "## Goal",
+        "",
+        row.get("goal") or "(not stated yet)",
+        "",
+        "## Workload / constraints / budget",
+        "",
+        f"- workload: {row.get('workload') or '(not stated)'}",
+        f"- budget: {row.get('budget') or '(not stated)'} {row.get('currency') or ''}".rstrip(),
+        f"- location: {row.get('location') or '(not stated)'}",
+        f"- constraints: {row.get('constraints') or '(none recorded)'}",
+        "",
+    ]
+    if priorities and priorities.get("ratings"):
+        lines += [
+            "## Priorities",
+            "",
+            "Rating scale: **4 = very important · 3 = important · 2 = not very important · 1 = not important**",
+            "",
+            "| # | trait | rating | meaning | weight | note |",
+            "|---|---|---|---|---|---|",
+        ]
+        for i, name in enumerate(priorities.get("trait_order") or list(priorities["ratings"].keys()), 1):
+            val = priorities["ratings"].get(name)
+            if val is None:
+                continue
+            note = (priorities.get("notes") or {}).get(name, "")
+            weight = (priorities.get("weights") or {}).get(name, "")
+            lines.append(
+                f"| {i} | {name} | {val} | {RATING_LABELS.get(int(val), '')} | {weight} | {note} |"
+            )
+        lines += ["", f"**Priority order:** {' > '.join(priorities.get('priority_order') or [])}", ""]
+        derived = priorities.get("derived_constraints") or []
+        if derived:
+            lines += ["**Derived constraints (notes as floors/gates):** " + "; ".join(derived), ""]
+    lines += [
+        "## Project materials",
+        "",
+        "- `home-system.json` / `home-system.md` — recursive probe of the home system",
+        "- `proposed-system.json` / `proposed-system.md` — recursive model of proposed component/system",
+        "- `bottlenecks.md` — bottleneck/compatibility chain",
+        "- `candidates.csv` — verified candidates (with URLs, price, specs, risks)",
+        "- `links.md` — ranked list of verified links",
+        "- `research/` — raw Playwright/page evidence and console logs",
+        "- `decision.md` — current recommendation and next actions",
+        "",
+    ]
+    write_text_atomic(wd / "brief.md", "\n".join(lines))
+
+
+def write_decision(wd: Path, row: dict, candidates: list[dict]) -> None:
+    ranked = sorted(
+        candidates,
+        key=lambda r: (-_num(r.get("fit_score")), r.get("product", "").lower()),
+    )
+    lines = [
+        f"# Decision — {row.get('project_name') or row.get('slug')}",
+        "",
+        f"- status: {row.get('status', '')}",
+        f"- updated: {row.get('updated_at', '')}",
+        f"- bottleneck: {row.get('bottleneck') or '(not identified yet)'}",
+        f"- chosen option: {row.get('chosen_option') or '(not chosen yet)'}",
+        f"- chosen URL: {row.get('chosen_url') or ''}",
+        f"- price: {row.get('price') or ''}",
+        "",
+        "## Why / notes",
+        "",
+        row.get("notes") or "(none)",
+        "",
+    ]
+    if ranked:
+        lines += ["## Ranked candidates", ""]
+        for i, c in enumerate(ranked, 1):
+            price = f"{c.get('currency', '')} {c.get('price', '')}".strip()
+            bits = [f"{c.get('product', '')}"]
+            if c.get("retailer"):
+                bits.append(f"@ {c['retailer']}")
+            if price:
+                bits.append(price)
+            if c.get("fit_score"):
+                bits.append(f"score {c['fit_score']}")
+            lines.append(f"{i}. " + " — ".join(bits))
+            if c.get("url"):
+                lines.append(f"   - {c['url']}")
+            if c.get("key_specs"):
+                lines.append(f"   - specs: {c['key_specs']}")
+            if c.get("risks"):
+                lines.append(f"   - risks: {c['risks']}")
+            if c.get("verified_at"):
+                lines.append(f"   - verified: {c['verified_at']}")
+        lines.append("")
+    write_text_atomic(wd / "decision.md", "\n".join(lines))
+
+
+def write_links(wd: Path, candidates: list[dict]) -> None:
+    ranked = sorted(
+        candidates,
+        key=lambda r: (-_num(r.get("fit_score")), r.get("product", "").lower()),
+    )
+    lines = ["# Verified links", ""]
+    if not ranked:
+        lines.append("No verified links recorded yet. Hunt with `ofan pw` and add with `specripper link`.")
+    for i, c in enumerate(ranked, 1):
+        price = f"{c.get('currency', '')} {c.get('price', '')}".strip()
+        extra = " · ".join(x for x in [
+            c.get("retailer", ""),
+            price,
+            c.get("condition", ""),
+            ("stock: " + c["stock"]) if c.get("stock") else "",
+            ("score: " + c["fit_score"]) if c.get("fit_score") else "",
+        ] if x)
+        lines.append(f"{i}. [{c.get('product') or c.get('url')}]({c.get('url')})" + (f" — {extra}" if extra else ""))
+        if c.get("key_specs"):
+            lines.append(f"   - specs: {c['key_specs']}")
+        if c.get("risks"):
+            lines.append(f"   - risks: {c['risks']}")
+        if c.get("notes"):
+            lines.append(f"   - notes: {c['notes']}")
+        if c.get("verified_at"):
+            lines.append(f"   - verified: {c['verified_at']}")
+    lines.append("")
+    write_text_atomic(wd / "links.md", "\n".join(lines))
+
+
+def _num(val) -> float:
+    try:
+        return float(str(val).strip())
+    except Exception:
+        return -1e9
+
+
+def proposed_stub() -> dict:
+    return {
+        "schema": SCHEMA,
+        "role": "proposed",
+        "name": "",
+        "kind": "",
+        "summary": "",
+        "requirements": {},
+        "interfaces": {},
+        "power": {},
+        "physical": {},
+        "software": {},
+        "dependencies": [],
+        "expected_effect_on_bottleneck": "",
+        "unknowns": [],
+        "sources": [],
+    }
+
+
+def write_proposed_stub(wd: Path) -> None:
+    p = wd / "proposed-system.json"
+    if not p.exists():
+        write_text_atomic(p, json.dumps(proposed_stub(), indent=2) + "\n")
+    md = wd / "proposed-system.md"
+    if not md.exists():
+        write_text_atomic(md, "# Proposed system\n\nFill from the user's goal and verified product/system specs. "
+                               "Keep unknowns explicit; do not guess.\n")
+
+
+def cmd_init(args) -> int:
+    if args.path:
+        home = Path(args.path).expanduser().resolve()
+        info = init_home(home)
+        write_pointer(home)
+    else:
+        home = resolve_home()
+        info = init_home(home)
+    emit(info, f"SpecRipper home: {info['home']}\n  traits:   {info['traits']}\n  projects: {info['projects']}\n  work:     {info['work']}", args.json)
+    return 0
+
+
+def cmd_where(args) -> int:
+    home = resolve_home()
+    info = {
+        "home": str(home),
+        "exists": home.exists(),
+        "traits": str(traits_path(home)),
+        "projects": str(projects_path(home)),
+        "work": str(work_root(home)),
+        "workdirs": sorted(str(p) for p in work_root(home).glob("*") if p.is_dir()) if work_root(home).is_dir() else [],
+    }
+    emit(info, f"{info['home']}{'' if info['exists'] else ' (not initialized; run specripper init)'}", args.json)
+    return 0
+
+
+def cmd_move(args) -> int:
+    src = resolve_home()
+    dst = Path(args.dest).expanduser().resolve()
+    if not src.exists():
+        print(f"specripper: home does not exist: {src}", file=sys.stderr)
+        return 2
+    if dst == src:
+        emit({"home": str(src)}, f"already at {src}", args.json)
+        return 0
+    try:
+        dst.relative_to(src)
+        print("specripper: cannot move a folder inside itself", file=sys.stderr)
+        return 1
+    except ValueError:
+        pass
+    if dst.exists() and any(dst.iterdir()) and not args.force:
+        print(f"specripper: destination exists and is not empty: {dst} (use --force to merge/move)", file=sys.stderr)
+        return 2
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        # Move children into existing empty/merge destination.
+        for child in src.iterdir():
+            target = dst / child.name
+            if target.exists():
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            shutil.move(str(child), str(target))
+        shutil.rmtree(src, ignore_errors=True)
+    else:
+        shutil.move(str(src), str(dst))
+    write_pointer(dst)
+    warn = ""
+    if os.environ.get("SPECRIPPER_HOME"):
+        warn = "warning: SPECRIPPER_HOME is set and still points at the old path; update or unset it."
+    data = {"home": str(dst), "moved_from": str(src)}
+    if warn:
+        data["warning"] = warn
+    emit(data, f"moved SpecRipper home: {src} -> {dst}\npointer: {pointer_file()}" +
+         (f"\n{warn}" if warn else ""), args.json)
+    return 0
+
+
+def cmd_traits(args) -> int:
+    home = resolve_home()
+    init_home(home)
+    traits = read_traits(home)
+    if args.json:
+        print(json.dumps({"ok": True, "traits": traits}, ensure_ascii=False))
+        return 0
+    print(f"Traits ({len(traits)}) — rate 4 very important / 3 important / 2 not very important / 1 not important:")
+    for i, t in enumerate(traits, 1):
+        desc = f" — {t.get('description')}" if t.get("description") else ""
+        print(f"{i}. {t['name']}{desc}")
+    return 0
+
+
+def cmd_trait(args) -> int:
+    home = resolve_home()
+    init_home(home)
+    traits = read_traits(home)
+    name = args.name.strip()
+    if not name:
+        print("specripper: trait name is empty", file=sys.stderr)
+        return 1
+    existing = None
+    for t in traits:
+        if t.get("name", "").lower() == name.lower():
+            existing = t
+            break
+    if existing:
+        if args.description:
+            existing["description"] = args.description
+        if args.prefer:
+            existing["prefer"] = args.prefer
+        action = "exists"
+    else:
+        existing = {
+            "name": name,
+            "description": args.description or "",
+            "prefer": args.prefer or "higher",
+            "added_at": now_iso(),
+        }
+        traits.append(existing)
+        action = "added"
+    write_traits(home, traits)
+    emit({"action": action, "trait": existing, "count": len(traits)},
+         f"{action}: {existing['name']} (traits: {len(traits)})", args.json)
+    return 0
+
+
+def cmd_projects(args) -> int:
+    home = resolve_home()
+    if not projects_path(home).exists():
+        init_home(home)
+    rows = read_projects(home)
+    if args.json:
+        print(json.dumps({"ok": True, "projects": rows}, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("(no projects yet — run `specripper project new SLUG --goal ...`)")
+        return 0
+    for r in rows:
+        budget = f"{r.get('currency', '')} {r.get('budget', '')}".strip()
+        bits = [r.get("slug", ""), r.get("kind", ""), r.get("status", "")]
+        if budget:
+            bits.append(budget)
+        print(" | ".join(bits) + f" — {r.get('goal', '')}")
+    return 0
+
+
+def cmd_patterns(args) -> int:
+    home = resolve_home()
+    if not projects_path(home).exists():
+        init_home(home)
+    rows = read_projects(home)
+    by_kind: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    top_priority: dict[str, int] = {}
+    chosen_counts: dict[str, int] = {}
+    rating_sums: dict[str, list[int]] = {}
+    for r in rows:
+        by_kind[r.get("kind") or "unknown"] = by_kind.get(r.get("kind") or "unknown", 0) + 1
+        by_status[r.get("status") or "unknown"] = by_status.get(r.get("status") or "unknown", 0) + 1
+        po = r.get("priority_order", "").strip()
+        if po:
+            first = po.split(">")[0].strip()
+            if first:
+                top_priority[first] = top_priority.get(first, 0) + 1
+        chosen = r.get("chosen_option", "").strip()
+        if chosen:
+            chosen_counts[chosen] = chosen_counts.get(chosen, 0) + 1
+        for part in (r.get("ratings") or "").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                k = k.strip(); v = v.strip()
+                if v.isdigit():
+                    rating_sums.setdefault(k, []).append(int(v))
+    avg_ratings = {k: round(sum(v) / len(v), 2) for k, v in rating_sums.items()}
+    data = {
+        "total": len(rows),
+        "by_kind": by_kind,
+        "by_status": by_status,
+        "top_priority": top_priority,
+        "average_ratings": avg_ratings,
+        "chosen_counts": chosen_counts,
+    }
+    if args.json:
+        print(json.dumps({"ok": True, **data}, ensure_ascii=False))
+        return 0
+    print(f"Projects: {len(rows)}")
+    print("By kind: " + (", ".join(f"{k}={v}" for k, v in sorted(by_kind.items())) or "—"))
+    print("By status: " + (", ".join(f"{k}={v}" for k, v in sorted(by_status.items())) or "—"))
+    print("Top priority: " + (", ".join(f"{k}={v}" for k, v in sorted(top_priority.items(), key=lambda x: -x[1])) or "—"))
+    print("Average ratings: " + (", ".join(f"{k}={v}" for k, v in sorted(avg_ratings.items(), key=lambda x: -x[1])) or "—"))
+    print("Chosen: " + (", ".join(f"{k}={v}" for k, v in sorted(chosen_counts.items(), key=lambda x: -x[1])) or "—"))
+    return 0
+
+
+def _slug_ok(slug: str) -> bool:
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", slug))
+
+
+def cmd_project_new(args) -> int:
+    home = resolve_home()
+    init_home(home)
+    slug = args.slug.strip().lower()
+    if not _slug_ok(slug):
+        print("specripper: slug must be lowercase letters/digits/._- (e.g. ssd-upgrade)", file=sys.stderr)
+        return 1
+    rows = read_projects(home)
+    if any(r.get("slug") == slug for r in rows):
+        print(f"specripper: project already exists: {slug}", file=sys.stderr)
+        return 2
+    wd = make_workdir(home, slug)
+    ts = now_iso()
+    row = {col: "" for col in PROJECT_COLUMNS}
+    row.update({
+        "project_id": f"p-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2)}",
+        "created_at": ts,
+        "updated_at": ts,
+        "project_name": args.name or args.slug,
+        "slug": slug,
+        "kind": args.kind or "hardware",
+        "status": "intake",
+        "goal": args.goal or "",
+        "workload": args.workload or "",
+        "home_system": args.home_system or "",
+        "proposed_component": args.proposed or "",
+        "constraints": args.constraints or "",
+        "budget": "" if args.budget is None else str(args.budget),
+        "currency": args.currency or "USD",
+        "location": args.location or "",
+        "workdir": f"work/{slug}",
+        "notes": args.notes or "",
+    })
+    write_projects(home, rows + [row])
+    write_text_atomic(wd / "priorities.json", json.dumps({
+        "schema": SCHEMA, "status": "pending", "scale": SCALE_DOC,
+        "ratings": {}, "weights": {}, "priority_order": [], "notes": {}
+    }, indent=2) + "\n")
+    write_text_atomic(wd / "bottlenecks.md", "# Bottlenecks\n\n(empty — fill from recursive home/proposed comparison)\n")
+    write_candidates(wd, [])
+    write_links(wd, [])
+    write_proposed_stub(wd)
+    write_brief(wd, row, None)
+    write_decision(wd, row, [])
+    info = {"project": row, "workdir": str(wd)}
+    emit(info, f"created project {slug}\nworkdir: {wd}\nnext: ask the initial questions, then `specripper project rate {slug} --ratings ...`", args.json)
+    return 0
+
+
+def _find_row(rows: list[dict], slug: str):
+    for i, r in enumerate(rows):
+        if r.get("slug") == slug:
+            return i, r
+    return None, None
+
+
+def cmd_project_rate(args) -> int:
+    home = resolve_home()
+    init_home(home)
+    rows = read_projects(home)
+    idx, row = _find_row(rows, args.slug)
+    if row is None:
+        print(f"specripper: no such project: {args.slug}", file=sys.stderr)
+        return 3
+    text = args.ratings
+    if args.answer_file:
+        text = Path(args.answer_file).expanduser().read_text(encoding="utf-8")
+    if not text:
+        print("specripper: pass --ratings TEXT or --answer-file FILE", file=sys.stderr)
+        return 1
+    traits = read_traits(home)
+    names = [t["name"] for t in traits]
+    parsed = parse_ratings(text, names)
+    if parsed["errors"]:
+        for e in parsed["errors"]:
+            print(f"specripper: rating error: {e}", file=sys.stderr)
+        return 1
+    if parsed["missing"]:
+        print("specripper: missing ratings for: " + ", ".join(parsed["missing"]), file=sys.stderr)
+        return 1
+    ratings = parsed["ratings"]
+    notes = parsed["notes"]
+
+    # Optional explicit priority order (names separated by > or , or ; or |)
+    order = []
+    if args.order:
+        for part in re.split(r"\s*(?:>|,|;|\|)\s*", args.order):
+            if not part.strip():
+                continue
+            t_idx = _lookup_trait(part, names)
+            if t_idx is None:
+                print(f"specripper: unknown trait in --order: {part!r}", file=sys.stderr)
+                return 1
+            if names[t_idx] not in order:
+                order.append(names[t_idx])
+    # remaining in rating order (stable by trait list order)
+    for n in sorted(names, key=lambda n: (-ratings[n], names.index(n))):
+        if n not in order:
+            order.append(n)
+
+    total_weight = sum(ratings.values()) or 1
+    weights = {n: round(ratings[n] / total_weight, 4) for n in names}
+    derived = derive_constraints(notes)
+    priorities = {
+        "schema": SCHEMA,
+        "scale": SCALE_DOC,
+        "status": "confirmed",
+        "trait_order": names,
+        "ratings": {n: ratings[n] for n in names},
+        "weights": weights,
+        "priority_order": order,
+        "explicit_order": bool(args.order),
+        "notes": notes,
+        "derived_constraints": derived,
+        "updated_at": now_iso(),
+    }
+    wd = home / (row.get("workdir") or f"work/{args.slug}")
+    wd.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(wd / "priorities.json", json.dumps(priorities, indent=2) + "\n")
+
+    row["priority_order"] = " > ".join(order)
+    row["ratings"] = "; ".join(f"{n}={ratings[n]}" for n in names)
+    row["priority_notes"] = " | ".join(f"{n}: {v}" for n, v in notes.items())
+    existing_constraints = [c.strip() for c in row.get("constraints", "").split("|") if c.strip()]
+    for c in derived:
+        if c not in existing_constraints:
+            existing_constraints.append(c)
+    if existing_constraints:
+        row["constraints"] = " | ".join(existing_constraints)
+    ts = now_iso()
+    row["updated_at"] = ts
+    if row.get("status") == "intake":
+        row["status"] = "probing"
+    rows[idx] = row
+    write_projects(home, rows)
+    write_brief(wd, row, priorities)
+    write_decision(wd, row, read_candidates(wd))
+    out = {"project": row, "priorities": priorities}
+    txt = [
+        f"priorities recorded for {args.slug}:",
+        f"  order: {' > '.join(order)}",
+        f"  weights: " + ", ".join(f"{n}={weights[n]:.3f}" for n in order),
+    ]
+    if derived:
+        txt.append("  derived constraints: " + "; ".join(derived))
+    emit(out, "\n".join(txt), args.json)
+    return 0
+
+
+def cmd_project_update(args) -> int:
+    home = resolve_home()
+    init_home(home)
+    rows = read_projects(home)
+    idx, row = _find_row(rows, args.slug)
+    if row is None:
+        print(f"specripper: no such project: {args.slug}", file=sys.stderr)
+        return 3
+    if args.status:
+        if args.status not in STATUSES:
+            print(f"specripper: status must be one of: {', '.join(STATUSES)}", file=sys.stderr)
+            return 1
+        row["status"] = args.status
+    for field in ("chosen_option", "chosen_url", "price", "bottleneck", "satisfaction",
+                  "home_system", "proposed_component", "workload", "budget", "currency",
+                  "location", "constraints", "candidates_considered"):
+        val = getattr(args, field, None)
+        if val is not None:
+            row[field] = str(val)
+    if args.notes is not None:
+        row["notes"] = args.notes
+    if args.append_notes:
+        old = row.get("notes", "").strip()
+        row["notes"] = (old + "\n" if old else "") + args.append_notes
+    if args.chosen_url:
+        row["chosen_url"] = args.chosen_url
+    row["updated_at"] = now_iso()
+    rows[idx] = row
+    write_projects(home, rows)
+    wd = home / (row.get("workdir") or f"work/{args.slug}")
+    priorities = read_json(wd / "priorities.json", None)
+    if priorities and priorities.get("status") == "confirmed":
+        write_brief(wd, row, priorities)
+    else:
+        write_brief(wd, row, None)
+    write_decision(wd, row, read_candidates(wd))
+    emit({"project": row, "workdir": str(wd)},
+         f"updated {args.slug}: status={row.get('status')} chosen={row.get('chosen_option') or '—'}", args.json)
+    return 0
+
+
+def cmd_link(args) -> int:
+    home = resolve_home()
+    init_home(home)
+    rows = read_projects(home)
+    idx, row = _find_row(rows, args.slug)
+    if row is None:
+        print(f"specripper: no such project: {args.slug}", file=sys.stderr)
+        return 3
+    url = args.url.strip()
+    if not re.match(r"^https?://", url):
+        print("specripper: --url must be http(s)", file=sys.stderr)
+        return 1
+    wd = home / (row.get("workdir") or f"work/{args.slug}")
+    wd.mkdir(parents=True, exist_ok=True)
+    cands = read_candidates(wd)
+    entry = {c: "" for c in CANDIDATE_COLUMNS}
+    for field in ("product", "retailer", "price", "currency", "condition", "stock",
+                  "key_specs", "fit_score", "risks", "notes"):
+        val = getattr(args, field, None)
+        if val is not None:
+            entry[field] = str(val)
+    entry["url"] = url
+    entry["currency"] = entry["currency"] or row.get("currency") or "USD"
+    entry["condition"] = entry["condition"] or "new"
+    entry["verified_at"] = now_iso()
+    # dedupe by URL: replace existing row
+    replaced = False
+    for i, c in enumerate(cands):
+        if c.get("url") == url:
+            # preserve old values when new optional values are blank
+            for k, v in c.items():
+                if not entry.get(k) and v:
+                    entry[k] = v
+            cands[i] = entry
+            replaced = True
+            break
+    if not replaced:
+        cands.append(entry)
+    # rank by fit_score descending; entries without a score go last in insertion order
+    def sort_key(item):
+        i, c = item
+        sc = c.get("fit_score", "").strip()
+        try:
+            num = float(sc)
+            return (0, -num, i)
+        except Exception:
+            return (1, 0.0, i)
+    ordered = [c for _, c in sorted(enumerate(cands), key=sort_key)]
+    for rank, c in enumerate(ordered, 1):
+        c["rank"] = str(rank)
+    write_candidates(wd, ordered)
+    write_links(wd, ordered)
+    row["candidates_considered"] = str(len(ordered))
+    row["links"] = "; ".join(c.get("url", "") for c in ordered[:12] if c.get("url"))
+    row["updated_at"] = now_iso()
+    rows[idx] = row
+    write_projects(home, rows)
+    priorities = read_json(wd / "priorities.json", None)
+    write_brief(wd, row, priorities if priorities and priorities.get("status") == "confirmed" else None)
+    write_decision(wd, row, ordered)
+    emit({"candidate": entry, "count": len(ordered), "links_md": str(wd / "links.md")},
+         f"{'updated' if replaced else 'added'} candidate for {args.slug} ({len(ordered)} total)\n{args.product} — {url}\nlinks: {wd / 'links.md'}", args.json)
+    return 0
+
+
+def cmd_project_dir(args) -> int:
+    home = resolve_home()
+    rows = read_projects(home)
+    idx, row = _find_row(rows, args.slug)
+    if row is None:
+        print(f"specripper: no such project: {args.slug}", file=sys.stderr)
+        return 3
+    wd = home / (row.get("workdir") or f"work/{args.slug}")
+    emit({"slug": args.slug, "workdir": str(wd)}, str(wd), args.json)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="specripper", add_help=True,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=__doc__,
+    )
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("init", help="create SpecRipper home, traits.json and projects.csv")
+    sp.add_argument("--path", help="initialize at PATH and remember it")
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("where", help="print resolved home and paths")
+    sp.set_defaults(func=cmd_where)
+
+    sp = sub.add_parser("move", help="move home folder and update pointer")
+    sp.add_argument("dest")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_move)
+
+    sp = sub.add_parser("traits", help="list traits")
+    sp.set_defaults(func=cmd_traits)
+    sp = sub.add_parser("trait", help="trait operations")
+    tsub = sp.add_subparsers(dest="trait_cmd")
+    ta = tsub.add_parser("add", help="add/update a trait")
+    ta.add_argument("name")
+    ta.add_argument("--description", default="")
+    ta.add_argument("--prefer", choices=("higher", "lower"), default=None)
+    ta.set_defaults(func=cmd_trait)
+
+    sp = sub.add_parser("projects", help="list projects")
+    sp.set_defaults(func=cmd_projects)
+    sp = sub.add_parser("patterns", help="summarize recurring priorities/outcomes")
+    sp.set_defaults(func=cmd_patterns)
+
+    sp = sub.add_parser("project", help="project operations")
+    psub = sp.add_subparsers(dest="project_cmd")
+
+    pn = psub.add_parser("new", help="create project + work folder")
+    pn.add_argument("slug")
+    pn.add_argument("--name")
+    pn.add_argument("--goal", default="")
+    pn.add_argument("--kind", choices=KINDS, default="hardware")
+    pn.add_argument("--workload", default="")
+    pn.add_argument("--home-system", default="")
+    pn.add_argument("--proposed", default="")
+    pn.add_argument("--constraints", default="")
+    pn.add_argument("--budget")
+    pn.add_argument("--currency", default="USD")
+    pn.add_argument("--location", default="")
+    pn.add_argument("--notes", default="")
+    pn.set_defaults(func=cmd_project_new)
+
+    pr = psub.add_parser("rate", help="parse ratings + notes into priorities.json")
+    pr.add_argument("slug")
+    pr.add_argument("--ratings", help="compact digits, numbered/name lines, or JSON")
+    pr.add_argument("--answer-file", help="file containing ratings/notes")
+    pr.add_argument("--order", help="optional explicit priority order, e.g. 'Cost,Speed,Compatibility'")
+    pr.set_defaults(func=cmd_project_rate)
+
+    pu = psub.add_parser("update", help="update project fields, notes and decision.md")
+    pu.add_argument("slug")
+    pu.add_argument("--status", help="one of: " + ", ".join(STATUSES))
+    pu.add_argument("--chosen", dest="chosen_option")
+    pu.add_argument("--chosen-url")
+    pu.add_argument("--price")
+    pu.add_argument("--bottleneck")
+    pu.add_argument("--candidates", dest="candidates_considered")
+    pu.add_argument("--notes")
+    pu.add_argument("--append-notes")
+    pu.add_argument("--constraints")
+    pu.add_argument("--satisfaction")
+    pu.add_argument("--home-system")
+    pu.add_argument("--proposed", dest="proposed_component")
+    pu.add_argument("--workload")
+    pu.add_argument("--budget")
+    pu.add_argument("--currency")
+    pu.add_argument("--location")
+    pu.set_defaults(func=cmd_project_update)
+
+    pd = psub.add_parser("dir", help="print project work folder")
+    pd.add_argument("slug")
+    pd.set_defaults(func=cmd_project_dir)
+
+    lk = sub.add_parser("link", help="add/update a verified candidate link")
+    lk.add_argument("slug")
+    lk.add_argument("--product", required=True)
+    lk.add_argument("--url", required=True)
+    lk.add_argument("--retailer", default="")
+    lk.add_argument("--price", default="")
+    lk.add_argument("--currency", default="")
+    lk.add_argument("--condition", default="")
+    lk.add_argument("--stock", default="")
+    lk.add_argument("--specs", dest="key_specs", default="")
+    lk.add_argument("--score", dest="fit_score", default="")
+    lk.add_argument("--risks", default="")
+    lk.add_argument("--notes", default="")
+    lk.set_defaults(func=cmd_link)
+    return p
+
+
+def main(argv: list[str]) -> int:
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    parser = build_parser()
+    if not argv:
+        parser.print_help()
+        return 0
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code or 0)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    args.json = as_json
+    try:
+        return int(args.func(args))
+    except BrokenPipeError:
+        return 0
+    except Exception as e:
+        if as_json:
+            print(json.dumps({"ok": False, "error": "failed", "msg": str(e)[:300]}))
+        else:
+            print(f"specripper: {str(e)[:300]}", file=sys.stderr)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

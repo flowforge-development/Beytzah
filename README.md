@@ -15,6 +15,7 @@ The name is Hebrew for *egg* — the box where we keep the good parts.
 
 - repo root — the core, shared pieces (the table below)
 - `math/` — pure math/logic setups you can point any system at (`decay`; [`read`](math/read.md), the read framework for choosing between options with many tradeoffs: rank by weight, exchange into one unit, add, decide; recursive goals, and the flow formula for learning the weights from salience and ROI)
+- `skills/` — agent skills (currently [`specripper`](skills/specripper/SKILL.md): informed-buy/compatibility agent with trait store, project ledger, recursive system probe and Playwright hunting)
 - `Ben/` — Ben's personal components
 - `Damian/` — Damian's personal components
 
@@ -52,6 +53,9 @@ addcmd foo.py
 | `locksmith` | `locksmith` | config-driven encryption with runtime-unlocked keys: generate a key with configured key software (age/rage/…), store the secret as obfuscated XOR shares, seal/open files and append/read jsonl message vaults; crypto tool, keys and vaults all in config. See [`locksmith.md`](locksmith.md) |
 | `query` | `query` | voice front door for an opencode agent: say "query", ask, say "query finished". Local wake word; transcription by OpenRouter's fastest provider (cloud won every comparison: see the read framework). The agent sizes every answer (simple / fog / lore), reads it aloud and shows a notification that never takes focus. "Look at my screen" attaches a screenshot and moves the session to DeepSeek, with a reminder every 30 min. Voice commands for sessions: "new session", "end session", "session status". Sessions are deleted when they end. See [`query.md`](query.md) |
 | `fixpaths` | `fixpaths` | rewrite moved path prefixes across text files + symlinks: absolute (`/home/...`), home (`~/...`, `$HOME/...`, `${HOME}/...`, systemd `%h/...`), relative (`./...`, `../...`) and symlink targets; keeps style, dry-run default, `--write`, boundary-safe, skips VCS/binary/cache trees |
+| `pwright` | `pwright` | Playwright browser mode for Ophanim: `search`, `page`, `hunt` — opens real search/product pages, returns links + JSON-LD offers/prices + page text + browser console log, never buys; also reachable as `ofan pw` |
+| `specripper` | `skills/specripper/scripts/specripper` | informed-buy skill state: `~/specripper` home (movable), `traits.json` JSON list, canonical `projects.csv` ledger, per-project work folder + ratings/notes parser; see [`skills/specripper/SKILL.md`](skills/specripper/SKILL.md) |
+| `specprobe` | `skills/specripper/scripts/specprobe` | recursive read-only home-system probe (CPU, memory, board/BIOS, GPU, storage, network, display, power, thermals, software/runtime), writes `home-system.json`/`.md` into a project work folder |
 
 ## Ophanim — the desktop body
 
@@ -69,7 +73,7 @@ origin is a lie waiting to become a misclick.
 
 | command | file | what it does |
 |---|---|---|
-| `ofan` | `ofan` | dispatcher: `state` `target` `tap` `see` `win` `dom` `move` `at` `click` `down` `up` `drag` `key` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
+| `ofan` | `ofan` | dispatcher: `state` `target` `tap` `see` `win` `dom` `pw` `move` `at` `click` `down` `up` `drag` `key` `type` `pos` `wheel` `doctor` `selftest`; `--json` gives one envelope, exit codes are a taxonomy |
 | `shot` | `shot` | screenshot with real client geometry: `--window PAT`, `--active`, `-w`, `--crop`, `--cursor`, `--json`; appends to a shot ledger |
 | `wm` | `wm` | window control via KWin scripting: `list`, `geom`, `active`, `under` (topmost window under the pointer), `focus` (unminimize + activate); all take `--id UUID` |
 | `cdp` | `cdp` | Chromium/Electron DevTools: `tabs`, `text`, `box CSS`, `hit X Y --expect SEL` (what is under a point), `eval`, `click CSS`, `fill`, `key CHORD`, `focus`, `scroll`, `shot`, `nav`; refuses to guess between multiple endpoints |
@@ -135,6 +139,13 @@ name the culprit when it refuses.
 miss its target. `ofan key` is OS-level and depends on the page holding DOM
 focus — `Tab` can walk focus out into browser chrome, after which OS keys land
 on the chrome, not the page.
+
+**Playwright mode (`ofan pw`).** For research that needs a real browser without
+touching the desktop, `ofan pw` dispatches to `pwright`: `search` returns result
+links, `page` extracts title/JSON-LD offers/meta price/text/links + the browser
+console log, `hunt` searches and visits top results and saves JSON/text/links/console
+evidence. It is read-only and never buys. Use a subagent for Playwright work and
+read the console log; see `pwright -h` and [`skills/specripper/SKILL.md`](skills/specripper/SKILL.md).
 
 ### Next
 

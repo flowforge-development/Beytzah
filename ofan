@@ -5,6 +5,7 @@
 #   see   [-m|-w|--active|--window PAT|--crop X,Y,W,H] [--cursor] [out.png]
 #   win   list|geom|under|active|focus PAT [--id UUID]
 #   dom   [--port P] tabs|text|box SEL|hit X Y --expect SEL|click SEL|fill SEL T|key CHORD|focus|scroll N|shot|nav URL
+#   pw    Playwright browser mode: search|page|hunt (see pwright -h)
 #   tap   HANDLE            win:PAT / win:{uuid} / dom:PORT#SEL
 #   click [BTN] [at X Y] [--confirm CMD]
 #   at X Y | move X Y | down|up [BTN] | drag X1 Y1 X2 Y2 | type TEXT | wheel N
@@ -457,6 +458,7 @@ case "$cmd" in
   see)      bin=shot ;;
   win)      bin=wm ;;
   dom)      bin=cdp ;;
+  pw|playwright) bin=pwright ;;
   move|at|click|type|pos|down|up|drag|key) bin=mouse ;;
   wheel)    bin=wheel ;;
   doctor)   bin=doctor ;;
