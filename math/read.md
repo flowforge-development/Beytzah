@@ -179,7 +179,7 @@ repeat     after every step: record what happened (rₑ), update s, re-solve
 
 ## Worked example: query's transcriber
 
-[query](../query.md) has to transcribe each spoken ask, either on this PC or in the
+[query](../../query/query.md) has to transcribe each spoken ask, either on this PC or in the
 cloud. Measured on a Ryzen 5 2600:
 
 | | local (faster-whisper small.en) | cloud (cohere/transcribe-2-nano) |

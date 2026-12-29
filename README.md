@@ -7,7 +7,9 @@ parts we keep reaching for, kept in public instead of a drawer.
 
 A shared **software LEGO box** — small, general-purpose, single-file components
 that snap into any machine. Each piece is one script, does one job, documents
-itself with `-h`, and composes with every other piece.
+itself with `-h`, and composes with every other piece. Every piece in this repo
+is a symlink to its own git repo under `~/Software/<name>/`; the real code,
+docs, and history live there.
 
 The name is Hebrew for *egg* — the box where we keep the good parts.
 
@@ -15,7 +17,8 @@ The name is Hebrew for *egg* — the box where we keep the good parts.
 
 - repo root — the core, shared pieces (the table below)
 - `math/` — pure math/logic setups you can point any system at (`decay`; [`read`](math/read.md), the read framework for choosing between options with many tradeoffs: rank by weight, exchange into one unit, add, decide; recursive goals, and the flow formula for learning the weights from salience and ROI)
-- `skills/` — agent skills (currently [`specripper`](skills/specripper/SKILL.md): informed-buy/compatibility agent with trait store, project ledger, recursive system probe and Playwright hunting)
+- `skills/` — agent skills ([`specripper`](skills/specripper/SKILL.md): informed-buy/compatibility agent with trait store, project ledger, recursive system probe and Playwright hunting; Cannon's `cut-and-reorder` and `burn-plugins`)
+- `cannon/` — the Cannon content automator suite: video indexer, edit engine, editing harness, sync calibration, burn overlays + plugins. Setup for humans and agents: [`cannon.md`](cannon.md)
 - `Ben/` — Ben's personal components
 - `Damian/` — Damian's personal components
 
@@ -27,7 +30,7 @@ simple name — no extension):
 ```sh
 git clone https://github.com/flowforge-development/Beytzah
 cd Beytzah
-./addcmd.sh addcmd.sh status.sh nosleep.sh
+../addcmd/addcmd.sh addcmd.sh status.sh nosleep.sh
 ```
 
 That puts `~/.local/bin` on your `PATH` (appends to `~/.bashrc` if missing)
@@ -48,6 +51,9 @@ addcmd foo.py
 | `nosleep` | `nosleep.sh` | holds `systemd-inhibit` (sleep + idle + lid) so long jobs finish; `start`/`status`/`stop` |
 | `scribe` | `scribe` | dark-mode UI for bulk human-in-the-loop work (tagging, verifying, rating): one JSON recipe lists the controls (buttons, sliders, text fields) and the items (text, images, audio, video, tables); answers are written back into the recipe. See [`scribe.md`](scribe.md) |
 | `gymlab` | `gymlab` | pluggable arcade test harness: a lab is a bash file with tasks, hints, solutions, a test engine, and tag bags; `gymlab` supplies the ASCII banner, `cheat/hint/task/reset/solve/graph`, and decayed ability tracking. See [`gymlab.md`](gymlab.md) |
+| `gym` | `gym` | tagged drill gyms: `gym regex`, `gym dabar`, named permanent drills with weighted/negated Dabar-style tag mixes, MCQ/written/lab question types (labs drop you in a workspace and verify), saved state/results by date/time, docs folder, legacy gymlab import, per-gym tutor agents. See [`gym.md`](gym.md) |
+| `mkagent` | `mkagent` | standalone OpenCode agent maker with flexible prompt-kind schema (`mkagent-schema.json`: tutor, super-tutor, driver, researcher, worker, generic; dos/donts + suggested templates/vars + own inclusions; `--permission` V2 rules): `mkagent NAME --description ... --kind tutor --var ...` writes a valid frontmatter Markdown agent; `--list-kinds`, `--show-kind`, `--list`, `--show`, `--remove`. See [`mkagent.md`](mkagent.md) |
+| `ask` | `ask` | lean Rust CLI to ask OpenCode agents: `ask [Agent] [LINES] <input...>`; remembers one active session per agent (30-day idle decay), `ask session` lists active sessions, `ask Robobrain 50 ...` includes the last 50 lines of piped stdin or the agent's prior ask transcript. Gym/gymlab intercept `ask` and route it to the gym tutor unless an agent is named. Repo: `~/Software/ask/`. See [`ask.md`](ask.md) |
 | `decay` | `math/decay.py` | exponential decay accumulator / leaky integrator: replay an event log into per-channel pass/fail weights and a signed ability offset; old raw events stay recorded, larger balances decay harder, per-channel λ. Used by gymlab. See [`math/decay.md`](math/decay.md) |
 | `reaper` | `reaper` | config-driven window rule log + open/close rules: plug any DE/system in with a `window_probe` command and per-rule `running`/`open`/`close` shell commands; log refreshes every 60 days (configurable). See [`reaper.md`](reaper.md) |
 | `locksmith` | `locksmith` | config-driven encryption with runtime-unlocked keys: generate a key with configured key software (age/rage/…), store the secret as obfuscated XOR shares, seal/open files and append/read jsonl message vaults; crypto tool, keys and vaults all in config. See [`locksmith.md`](locksmith.md) |
@@ -178,6 +184,25 @@ Whole monitor changed -> whole monitor shows (a raised window is most of the
 frame). `data.diff` is null when nothing changed. Frames ring at 400;
 `ofan forget [KEEP]` deletes history (default: all). There is no `changed`
 field - the image is the evidence.
+
+## Cannon — the content automator
+
+Raw footage in → indexed, edited, synced, burned video out. Lives in `cannon/`
+(symlinked to the sibling `../Cannon` checkout). Full setup for humans and
+agents: [`cannon.md`](cannon.md).
+
+| component | entry point | what it does |
+|---|---|---|
+| 01 Ingestor / indexer | `cannon/index_video_for_agent.py` | Raw video → CFR master + frame-exact `edit_map.json` (words, utterances, speech/silence/noise). |
+| 02 Edit engine | `cannon/cannon_edit.py` | Transcript/word lookup, dead-air recipes, frame-exact state + render. |
+| 03 Editing harness | `cannon/cannon_harness.py` | Per-video workspace: clips, labels, tags, notes, cut/move, labeling, scratchpad, recipe export. |
+| 04 Sync calibration | `cannon/cannon_sync.py` | SyncNet A/V offset analysis and corrected master/edit-map output. |
+| 05 Burn overlays | `cannon/cannon_burn.py` + `cannon/burn_plugins/` | Timed HTML overlays over video; plugins `scripture_box`, `supporting_verses`, `original_language`. |
+
+The editor agent and skills are exposed at
+[`agents/cannon-editor.md`](agents/cannon-editor.md),
+[`skills/cut-and-reorder`](skills/cut-and-reorder) and
+[`skills/burn-plugins`](skills/burn-plugins).
 
 ## Agent rules
 

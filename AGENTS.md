@@ -20,9 +20,15 @@ Every action returns only:
 - Frames include the cursor, so a move is visible.
 - Your own shell output changes the screen. A crop at your terminal is you.
 
-Screen: `DVI-D-1 0,30 1680x1050` · `HDMI-A-1 1680,0 1920x1080`. Global layout
-pixels, client geometry, no shadow. `wm under` = topmost, not newest.
-Attention = pointer's monitor.
+Screen, one of two layouts (`screen` prints the live one; check before any
+coordinate math):
+
+- Desk (side by side, 3600 wide): `DVI-D-1 0,30 1680x1050` · `HDMI-A-1 1680,0 1920x1080`
+- AR specs in (stacked, 1920x2130): `HDMI-A-1 0,0 1920x1080` on top ·
+  `DVI-D-1 120,1080 1680x1050` below it
+
+Global layout pixels, client geometry, no shadow. `wm under` = topmost, not
+newest. Attention = pointer's monitor.
 
 Web research: `ofan pw search|page|hunt` (Playwright, headless; read-only, no pointer moves).
 Read the console log it returns/saves; details in `pwright -h` and `skills/specripper/SKILL.md`.

@@ -1,0 +1,1 @@
+../../Cannon/.opencode/agents/cannon-editor.md
